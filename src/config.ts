@@ -18,3 +18,9 @@ export const loadConfig = (environment: NodeJS.ProcessEnv = process.env): AppCon
   }
   return result.data;
 };
+
+export const loadDirectDatabaseUrl = (environment: NodeJS.ProcessEnv = process.env): string => {
+  const result = z.object({ DIRECT_URL: z.string().url() }).safeParse(environment);
+  if (!result.success) throw new Error('DIRECT_URL is missing or invalid');
+  return result.data.DIRECT_URL;
+};

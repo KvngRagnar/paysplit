@@ -9,7 +9,8 @@
     "start": "node dist/server.js",
     "test": "vitest run",
     "lint": "eslint .",
-    "reconcile": "vitest run tests/reconciliation.test.ts"
+    "reconcile": "vitest run tests/reconciliation.test.ts",
+    "check:ledger": "tsx scripts/ledger-integration-check.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.0",

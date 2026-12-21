@@ -1,0 +1,120 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum WalletType {
+  AVAILABLE
+  SAVINGS
+}
+
+enum AccountType {
+  PROVIDER_COLLECTION_CLEARING
+  PROVIDER_SETTLEMENT_CASH
+  USER_AVAILABLE_WALLET
+  USER_SAVINGS_WALLET
+  BENEFICIARY_PAYOUT_PAYABLE
+  PROVIDER_PAYOUT_CLEARING
+  SUSPENSE
+}
+
+enum NormalSide {
+  DEBIT
+  CREDIT
+}
+
+enum SplitRuleKind {
+  FIXED
+  PERCENTAGE
+}
+
+model User {
+  id             String          @id @default(uuid()) @db.Uuid
+  email          String          @unique
+  passwordHash   String
+  createdAt      DateTime        @default(now())
+  wallets        Wallet[]
+  splitRules     SplitRule[]
+  ledgerAccounts LedgerAccount[]
+  payCycles      PayCycle[]
+}
+
+model Wallet {
+  id        String     @id @default(uuid()) @db.Uuid
+  userId    String     @db.Uuid
+  type      WalletType
+  currency  String     @default("NGN") @db.VarChar(3)
+  createdAt DateTime   @default(now())
+  user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  accounts  LedgerAccount[]
+
+  @@unique([userId, type, currency])
+}
+
+model LedgerAccount {
+  id          String       @id @default(uuid()) @db.Uuid
+  userId      String?      @db.Uuid
+  walletId    String?      @db.Uuid
+  type        AccountType
+  normalSide  NormalSide
+  currency    String       @default("NGN") @db.VarChar(3)
+  createdAt   DateTime     @default(now())
+  user        User?        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  wallet      Wallet?      @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  entries     LedgerEntry[]
+
+  @@index([userId, type])
+}
+
+model LedgerTransaction {
+  id             String        @id @default(uuid()) @db.Uuid
+  idempotencyKey String        @unique
+  source         String
+  sourceReference String?
+  currency       String        @default("NGN") @db.VarChar(3)
+  createdAt      DateTime      @default(now())
+  entries        LedgerEntry[]
+}
+
+model LedgerEntry {
+  id            String           @id @default(uuid()) @db.Uuid
+  transactionId String           @db.Uuid
+  accountId     String           @db.Uuid
+  debitKobo     BigInt           @default(0)
+  creditKobo    BigInt           @default(0)
+  createdAt     DateTime         @default(now())
+  transaction   LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  account       LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
+
+  @@index([accountId, createdAt])
+}
+
+model SplitRule {
+  id          String        @id @default(uuid()) @db.Uuid
+  userId      String        @db.Uuid
+  destination String
+  kind        SplitRuleKind
+  amount      BigInt
+  priority    Int           @default(0)
+  active      Boolean       @default(true)
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  user        User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, active, priority])
+}
+
+model PayCycle {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  cycleKey  String   @db.VarChar(7)
+  status    String   @default("PENDING")
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, cycleKey])
+}

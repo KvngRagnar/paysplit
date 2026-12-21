@@ -7,6 +7,12 @@ const configSchema = z.object({
   PAYSTACK_SECRET_KEY: z.string().min(9).startsWith('sk_test_'),
   COLLECTION_MODE: z.enum(['sandbox', 'paystack_dva']).default('sandbox'),
   JWT_SECRET: z.string().min(32).optional(),
+  SMTP_HOST: z.string().min(1).optional(),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65_535).optional(),
+  SMTP_USER: z.string().min(1).optional(),
+  SMTP_PASSWORD: z.string().min(1).optional(),
+  MAIL_FROM: z.string().min(1).optional(),
+  APP_BASE_URL: z.string().url().optional(),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

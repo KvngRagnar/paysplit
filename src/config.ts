@@ -6,6 +6,7 @@ const configSchema = z.object({
   DATABASE_URL: z.string().min(1),
   PAYSTACK_SECRET_KEY: z.string().min(9).startsWith('sk_test_'),
   COLLECTION_MODE: z.enum(['sandbox', 'paystack_dva']).default('sandbox'),
+  JWT_SECRET: z.string().min(32).optional(),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

@@ -21,4 +21,15 @@ describe('loadConfig', () => {
       PAYSTACK_SECRET_KEY: '<PAYSTACK_SECRET_KEY>',
     })).toThrow(/PAYSTACK_SECRET_KEY/);
   });
+
+  it('keeps JWT_SECRET optional for utility scripts and enforces its minimum when supplied', () => {
+    const environment = {
+      DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
+      PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
+    };
+    expect(loadConfig(environment).JWT_SECRET).toBeUndefined();
+    expect(loadConfig({ ...environment, JWT_SECRET: '<JWT_SECRET_PLACEHOLDER_32_CHARS>' }).JWT_SECRET)
+      .toBe('<JWT_SECRET_PLACEHOLDER_32_CHARS>');
+    expect(() => loadConfig({ ...environment, JWT_SECRET: '<JWT_SECRET_SHORT>' })).toThrow(/JWT_SECRET/);
+  });
 });

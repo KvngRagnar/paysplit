@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { ConsoleMailer, createMailer, SmtpMailer } from '../src/mail/mailer.js';
 
 describe('loadConfig', () => {
   it('parses validated configuration and applies defaults', () => {
@@ -31,5 +32,22 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...environment, JWT_SECRET: '<JWT_SECRET_PLACEHOLDER_32_CHARS>' }).JWT_SECRET)
       .toBe('<JWT_SECRET_PLACEHOLDER_32_CHARS>');
     expect(() => loadConfig({ ...environment, JWT_SECRET: '<JWT_SECRET_SHORT>' })).toThrow(/JWT_SECRET/);
+  });
+
+  it('selects SMTP only when all SMTP values are configured', () => {
+    const environment = {
+      DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
+      PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
+    };
+    expect(createMailer(loadConfig({ ...environment, SMTP_HOST: 'mail.example.test' }))).toBeInstanceOf(ConsoleMailer);
+    expect(createMailer(loadConfig({
+      ...environment,
+      SMTP_HOST: 'mail.example.test',
+      SMTP_PORT: '465',
+      SMTP_USER: '<SMTP_USER_PLACEHOLDER>',
+      SMTP_PASSWORD: '<SMTP_PASSWORD_PLACEHOLDER>',
+      MAIL_FROM: 'PaySplit <noreply@example.test>',
+      APP_BASE_URL: 'https://app.example.test',
+    }))).toBeInstanceOf(SmtpMailer);
   });
 });

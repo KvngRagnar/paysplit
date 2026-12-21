@@ -8,5 +8,12 @@ export type ReconciliationResult = {
 export const reconcileEntries = (entries: readonly { debitKobo: bigint; creditKobo: bigint }[]): ReconciliationResult => {
   const debitKobo = entries.reduce((sum, entry) => sum + entry.debitKobo, 0n);
   const creditKobo = entries.reduce((sum, entry) => sum + entry.creditKobo, 0n);
-  return { balanced: entries.length >= 2 && debitKobo === creditKobo, debitKobo, creditKobo, differenceKobo: debitKobo - creditKobo };
+  const validEntries = entries.every((entry) =>
+    (entry.debitKobo > 0n && entry.creditKobo === 0n) || (entry.creditKobo > 0n && entry.debitKobo === 0n));
+  return {
+    balanced: entries.length >= 2 && validEntries && debitKobo === creditKobo,
+    debitKobo,
+    creditKobo,
+    differenceKobo: debitKobo - creditKobo,
+  };
 };

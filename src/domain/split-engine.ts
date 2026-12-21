@@ -29,7 +29,7 @@ export type SplitResult = {
 const compareIds = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 
 const roundedPercentageAmount = (incomeKobo: number, basisPoints: number): number =>
-  Math.floor((incomeKobo * basisPoints + 5_000) / 10_000);
+  Number((BigInt(incomeKobo) * BigInt(basisPoints) + 5_000n) / 10_000n);
 
 /** Allocate integer kobo in a deterministic order. Percentages are based on original income. */
 export const calculateSplit = (incomeKobo: number, rules: readonly SplitRule[]): SplitResult => {

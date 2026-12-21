@@ -38,6 +38,15 @@ describe('calculateSplit', () => {
     expect(result.allocations[0]?.allocatedKobo).toBe(1);
   });
 
+  it('calculates percentages safely at the maximum supported integer income', () => {
+    const incomeKobo = Number.MAX_SAFE_INTEGER;
+    const result = calculateSplit(incomeKobo, [
+      { id: 'full', priority: 1, kind: 'percentage', amount: 10_000, destination: 'beneficiary' },
+    ]);
+    expect(result.allocations[0]?.allocatedKobo).toBe(incomeKobo);
+    expect(result.remainderKobo).toBe(0);
+  });
+
   it('caps a request at remaining income and reports later rules as skipped', () => {
     const result = calculateSplit(100, [
       { id: 'fixed', priority: 1, kind: 'fixed', amount: 80, destination: 'a' },

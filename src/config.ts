@@ -4,7 +4,7 @@ const configSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
   DATABASE_URL: z.string().min(1),
-  PAYSTACK_SECRET_KEY: z.string().startsWith('sk_test_'),
+  PAYSTACK_SECRET_KEY: z.string().min(9).startsWith('sk_test_'),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

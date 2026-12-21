@@ -18,4 +18,15 @@ describe('reconcileEntries', () => {
       { debitKobo: 0n, creditKobo: 10n },
     ])).toMatchObject({ balanced: false, differenceKobo: 1n });
   });
+
+  it('rejects entries with negative amounts or both sides populated', () => {
+    expect(reconcileEntries([
+      { debitKobo: -1n, creditKobo: 0n },
+      { debitKobo: 0n, creditKobo: -1n },
+    ]).balanced).toBe(false);
+    expect(reconcileEntries([
+      { debitKobo: 5n, creditKobo: 5n },
+      { debitKobo: 0n, creditKobo: 0n },
+    ]).balanced).toBe(false);
+  });
 });

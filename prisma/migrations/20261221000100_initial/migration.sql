@@ -101,7 +101,11 @@ DECLARE
   debit_total NUMERIC;
   credit_total NUMERIC;
 BEGIN
-  target_id := CASE WHEN TG_TABLE_NAME = 'LedgerTransaction' THEN COALESCE(NEW."id", OLD."id") ELSE COALESCE(NEW."transactionId", OLD."transactionId") END;
+  IF TG_TABLE_NAME = 'LedgerTransaction' THEN
+    IF TG_OP = 'DELETE' THEN target_id := OLD."id"; ELSE target_id := NEW."id"; END IF;
+  ELSE
+    IF TG_OP = 'DELETE' THEN target_id := OLD."transactionId"; ELSE target_id := NEW."transactionId"; END IF;
+  END IF;
   SELECT COUNT(entry."id"), COUNT(*) FILTER (WHERE account."currency" <> ledger_tx."currency"),
          COALESCE(SUM(entry."debitKobo"), 0), COALESCE(SUM(entry."creditKobo"), 0)
     INTO entry_count, mismatched_currency_count, debit_total, credit_total

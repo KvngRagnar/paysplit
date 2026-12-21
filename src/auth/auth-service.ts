@@ -126,7 +126,7 @@ export class AuthService {
     try {
       await this.passwordResetDelivery.sendPasswordReset(user.email, resetToken);
     } catch {
-      // Delivery failures are intentionally indistinguishable from unknown email addresses.
+      console.error('Password reset email delivery failed');
     }
   }
 

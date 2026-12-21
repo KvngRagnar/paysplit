@@ -44,49 +44,54 @@ model User {
 }
 
 model Wallet {
-  id        String     @id @default(uuid()) @db.Uuid
-  userId    String     @db.Uuid
+  id        String          @id @default(uuid()) @db.Uuid
+  userId    String          @db.Uuid
   type      WalletType
-  currency  String     @default("NGN") @db.VarChar(3)
-  createdAt DateTime   @default(now())
-  user      User       @relation(fields: [userId], references: [id], onDelete: Restrict)
+  currency  String          @default("NGN") @db.VarChar(3)
+  createdAt DateTime        @default(now())
+  user      User            @relation(fields: [userId], references: [id], onDelete: Restrict)
   accounts  LedgerAccount[]
 
   @@unique([userId, type, currency])
 }
 
 model LedgerAccount {
-  id          String       @id @default(uuid()) @db.Uuid
-  userId      String?      @db.Uuid
-  walletId    String?      @db.Uuid
-  type        AccountType
-  normalSide  NormalSide
-  currency    String       @default("NGN") @db.VarChar(3)
-  createdAt   DateTime     @default(now())
-  user        User?        @relation(fields: [userId], references: [id], onDelete: Restrict)
-  wallet      Wallet?      @relation(fields: [walletId], references: [id], onDelete: Restrict)
-  entries     LedgerEntry[]
+  id         String        @id @default(uuid()) @db.Uuid
+  userId     String?       @db.Uuid
+  walletId   String?       @db.Uuid
+  type       AccountType
+  normalSide NormalSide
+  currency   String        @default("NGN") @db.VarChar(3)
+  createdAt  DateTime      @default(now())
+  user       User?         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  wallet     Wallet?       @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  entries    LedgerEntry[]
 
+  @@unique([userId, type, currency])
+  // PostgreSQL-specific partial unique indexes are maintained in the hardening migration.
   @@index([userId, type])
 }
 
 model LedgerTransaction {
-  id             String        @id @default(uuid()) @db.Uuid
-  idempotencyKey String        @unique
-  source         String
-  sourceReference String?
-  currency       String        @default("NGN") @db.VarChar(3)
-  createdAt      DateTime      @default(now())
-  entries        LedgerEntry[]
+  id                    String             @id @default(uuid()) @db.Uuid
+  idempotencyKey        String             @unique
+  source                String
+  sourceReference       String?
+  currency              String             @default("NGN") @db.VarChar(3)
+  reversesTransactionId String?            @unique @db.Uuid
+  createdAt             DateTime           @default(now())
+  entries               LedgerEntry[]
+  reversesTransaction   LedgerTransaction? @relation("LedgerReversal", fields: [reversesTransactionId], references: [id], onDelete: Restrict)
+  reversedBy            LedgerTransaction? @relation("LedgerReversal")
 }
 
 model LedgerEntry {
-  id            String           @id @default(uuid()) @db.Uuid
-  transactionId String           @db.Uuid
-  accountId     String           @db.Uuid
-  debitKobo     BigInt           @default(0)
-  creditKobo    BigInt           @default(0)
-  createdAt     DateTime         @default(now())
+  id            String            @id @default(uuid()) @db.Uuid
+  transactionId String            @db.Uuid
+  accountId     String            @db.Uuid
+  debitKobo     BigInt            @default(0)
+  creditKobo    BigInt            @default(0)
+  createdAt     DateTime          @default(now())
   transaction   LedgerTransaction @relation(fields: [transactionId], references: [id], onDelete: Restrict)
   account       LedgerAccount     @relation(fields: [accountId], references: [id], onDelete: Restrict)
 
@@ -105,6 +110,7 @@ model SplitRule {
   updatedAt   DateTime      @updatedAt
   user        User          @relation(fields: [userId], references: [id], onDelete: Restrict)
 
+  // The kind-dependent amount CHECK is enforced by the hardening migration.
   @@index([userId, active, priority])
 }
 

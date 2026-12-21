@@ -1,0 +1,158 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { AppConfig } from '../config.js';
+import {
+  PaystackDedicatedAccountUnavailableError,
+  type CollectionAccount,
+  type CreateTransferRecipientInput,
+  type InitiateTransferInput,
+  type PaymentProvider,
+  type ResolvedAccount,
+  type TransferRecipient,
+  type TransferResult,
+} from './payment-provider.js';
+import { SandboxCollectionProvider } from './sandbox-collection-provider.js';
+
+const PAYSTACK_BASE_URL = 'https://api.paystack.co';
+
+type PaystackEnvelope<T> = { status: boolean; data?: T };
+type ResolveData = { account_number: string; account_name: string; bank_id?: number };
+type RecipientData = {
+  recipient_code: string;
+  name: string;
+  currency: string;
+  details: { account_number: string; bank_code: string };
+};
+type TransferData = {
+  reference: string;
+  transfer_code: string;
+  amount: number;
+  currency: string;
+  status: string;
+};
+
+const normalizeTransfer = (data: TransferData): TransferResult => ({
+  reference: data.reference,
+  transferCode: data.transfer_code,
+  amountKobo: data.amount,
+  currency: data.currency,
+  status: data.status,
+});
+
+export class PaystackProvider implements PaymentProvider {
+  private readonly sandboxCollectionProvider: SandboxCollectionProvider;
+
+  public constructor(
+    private readonly secretKey: string,
+    private readonly collectionMode: AppConfig['COLLECTION_MODE'] = 'sandbox',
+    private readonly fetchImpl: typeof fetch = fetch,
+    sandboxCollectionProvider = new SandboxCollectionProvider(),
+  ) {
+    this.sandboxCollectionProvider = sandboxCollectionProvider;
+  }
+
+  public async resolveAccount(input: { accountNumber: string; bankCode: string }): Promise<ResolvedAccount> {
+    const query = new URLSearchParams({ account_number: input.accountNumber, bank_code: input.bankCode });
+    const data = await this.request<ResolveData>(`/bank/resolve?${query.toString()}`, { method: 'GET' });
+    return {
+      accountNumber: data.account_number,
+      accountName: data.account_name,
+      ...(data.bank_id === undefined ? {} : { bankId: data.bank_id }),
+    };
+  }
+
+  public async createTransferRecipient(input: CreateTransferRecipientInput): Promise<TransferRecipient> {
+    const data = await this.request<RecipientData>('/transferrecipient', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'nuban',
+        name: input.name,
+        account_number: input.accountNumber,
+        bank_code: input.bankCode,
+        currency: input.currency ?? 'NGN',
+        ...(input.description === undefined ? {} : { description: input.description }),
+      }),
+    });
+    return {
+      recipientCode: data.recipient_code,
+      name: data.name,
+      accountNumber: data.details.account_number,
+      bankCode: data.details.bank_code,
+      currency: data.currency,
+    };
+  }
+
+  public async initiateTransfer(input: InitiateTransferInput): Promise<TransferResult> {
+    this.validateTransfer(input);
+    const data = await this.request<TransferData>('/transfer', {
+      method: 'POST',
+      body: JSON.stringify({
+        source: 'balance',
+        amount: input.amountKobo,
+        recipient: input.recipientCode,
+        reference: input.reference,
+        currency: input.currency ?? 'NGN',
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+      }),
+    });
+    return normalizeTransfer(data);
+  }
+
+  public async verifyTransfer(reference: string): Promise<TransferResult> {
+    if (!this.isValidReference(reference)) throw new Error('Transfer reference is invalid');
+    const data = await this.request<TransferData>(`/transfer/verify/${encodeURIComponent(reference)}`, { method: 'GET' });
+    return normalizeTransfer(data);
+  }
+
+  public verifyWebhookSignature(rawBody: Buffer, signature: string): boolean {
+    if (!/^[0-9a-fA-F]{128}$/.test(signature)) return false;
+    const expected = createHmac('sha512', this.secretKey).update(rawBody).digest();
+    const received = Buffer.from(signature, 'hex');
+    return expected.length === received.length && timingSafeEqual(expected, received);
+  }
+
+  public async provisionCollectionAccount(userId: string): Promise<CollectionAccount> {
+    if (this.collectionMode === 'paystack_dva') throw new PaystackDedicatedAccountUnavailableError();
+    return this.sandboxCollectionProvider.provisionCollectionAccount(userId);
+  }
+
+  private validateTransfer(input: InitiateTransferInput): void {
+    if (!Number.isSafeInteger(input.amountKobo) || input.amountKobo <= 0) {
+      throw new Error('Transfer amount must be a positive integer number of kobo');
+    }
+    if (!this.isValidReference(input.reference)) throw new Error('Transfer reference is invalid');
+    if (input.recipientCode.trim().length === 0) throw new Error('Transfer recipient code is required');
+  }
+
+  private isValidReference(reference: string): boolean {
+    return reference.length >= 16 && reference.length <= 50 && /^[a-z0-9_-]+$/.test(reference);
+  }
+
+  private async request<T>(path: string, init: RequestInit): Promise<T> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${PAYSTACK_BASE_URL}${path}`, {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${this.secretKey}`,
+          'Content-Type': 'application/json',
+          ...(init.headers ?? {}),
+        },
+      });
+    } catch {
+      throw new Error('Paystack API request failed before receiving a response');
+    }
+
+    if (!response.ok) throw new Error(`Paystack API request failed (HTTP ${response.status})`);
+    let envelope: PaystackEnvelope<T>;
+    try {
+      envelope = await response.json() as PaystackEnvelope<T>;
+    } catch {
+      throw new Error('Paystack API returned an invalid response');
+    }
+    if (!envelope.status || envelope.data === undefined) throw new Error('Paystack API request was not successful');
+    return envelope.data;
+  }
+}
+
+export const createPaymentProvider = (config: Pick<AppConfig, 'PAYSTACK_SECRET_KEY' | 'COLLECTION_MODE'>): PaymentProvider =>
+  new PaystackProvider(config.PAYSTACK_SECRET_KEY, config.COLLECTION_MODE);

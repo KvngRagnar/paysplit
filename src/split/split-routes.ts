@@ -5,6 +5,8 @@ import { createAuthenticatePreHandler } from '../auth/auth-routes.js';
 import { PaystackWebhookService, SplitOrchestrator, type WebhookPayload } from './split-orchestrator.js';
 
 const sandboxPayInSchema = z.object({ amountKobo: z.number().int().positive().safe(), reference: z.string().min(1).max(100) }).strict();
+const sandboxTransferParamsSchema = z.object({ reference: z.string().regex(/^[a-z0-9_-]{16,50}$/) });
+const sandboxTransferSettleSchema = z.object({ outcome: z.enum(['success', 'failed']), reason: z.string().trim().min(1).max(250).optional() }).strict();
 const webhookSchema = z.object({ event: z.string().min(1), data: z.record(z.string(), z.unknown()) }).passthrough();
 
 const sendError = (reply: FastifyReply, request: FastifyRequest, error: unknown): FastifyReply => {
@@ -25,6 +27,7 @@ export const registerSplitRoutes = (
   authService: Pick<AuthService, 'authenticate'>,
   collectionMode: 'sandbox' | 'paystack_dva',
   environment: 'development' | 'test' | 'production' = 'test',
+  payoutMode: 'sandbox' | 'paystack' = 'sandbox',
 ): void => {
   app.post('/webhooks/paystack', async (request, reply) => {
     const rawBody = request.rawBody;
@@ -65,7 +68,7 @@ export const registerSplitRoutes = (
         data: { reference: parsed.data.reference, account_number: accountNumber, amount: parsed.data.amountKobo },
       });
       const result = await webhook.handle(signed.rawBody, signed.signature, JSON.parse(signed.rawBody.toString('utf8')) as WebhookPayload);
-      return reply.code(202).send({ sandboxOnly: true, received: true, duplicate: result.duplicate });
+      return reply.code(202).send({ sandboxOnly: 'SANDBOX ONLY', received: true, duplicate: result.duplicate });
     } catch (error) {
       return sendError(reply, request, error);
     }
@@ -77,5 +80,30 @@ export const registerSplitRoutes = (
     }
     const result = await split.retryPendingTransfers();
     return reply.code(200).send({ retry: result });
+  });
+
+  app.post('/sandbox/transfers/:reference/settle', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
+    if (payoutMode !== 'sandbox') {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
+    }
+    const params = sandboxTransferParamsSchema.safeParse(request.params);
+    if (!params.success) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Resource not found', requestId: request.id } });
+    const parsed = sandboxTransferSettleSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'INVALID_BODY', message: 'Request body is invalid', requestId: request.id } });
+    const event = parsed.data.outcome === 'success' ? 'transfer.success' : 'transfer.failed';
+    const signed = webhook.signSandboxPayload({
+      event,
+      data: {
+        reference: params.data.reference,
+        transfer_code: `SANDBOX_${params.data.reference}`,
+        ...(parsed.data.reason === undefined ? {} : { reason: parsed.data.reason }),
+      },
+    });
+    try {
+      const result = await webhook.handle(signed.rawBody, signed.signature, JSON.parse(signed.rawBody.toString('utf8')) as WebhookPayload);
+      return reply.code(200).send({ sandboxOnly: 'SANDBOX ONLY', received: true, duplicate: result.duplicate });
+    } catch (error) {
+      return sendError(reply, request, error);
+    }
   });
 };

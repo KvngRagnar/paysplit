@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PaystackApiError, type PaymentProvider } from '../providers/payment-provider.js';
+import { PaystackApiError, TransferNotFoundError, type PaymentProvider } from '../providers/payment-provider.js';
 import { calculateSplit } from '../domain/split-engine.js';
 import { disbursementCapForTier } from './limits.js';
 
@@ -59,7 +59,7 @@ export interface SplitRepository {
 }
 
 export type PayInEvent = { reference: string; accountNumber: string; amountKobo: number };
-export type PayInResult = { credited: boolean; split: boolean; sandboxOnly?: true; status?: string };
+export type PayInResult = { credited: boolean; split: boolean; sandboxOnly?: 'SANDBOX ONLY'; status?: string };
 
 export class SplitOrchestrator {
   public constructor(
@@ -158,7 +158,7 @@ export class SplitOrchestrator {
         alreadyKnown += 1;
         continue;
       } catch (error) {
-        if (!(error instanceof PaystackApiError) || !error.notFound) {
+        if (!(error instanceof TransferNotFoundError) && (!(error instanceof PaystackApiError) || !error.notFound)) {
           this.logTransferFailure('transfer', transfer.transferId, error);
           continue;
         }

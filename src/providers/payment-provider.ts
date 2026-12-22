@@ -14,6 +14,7 @@ export type TransferRecipient = {
   accountNumber: string;
   bankCode: string;
   currency: string;
+  sandboxOnly?: 'SANDBOX ONLY';
 };
 
 export type InitiateTransferInput = {
@@ -29,7 +30,15 @@ export type TransferResult = {
   amountKobo: number;
   currency: string;
   status: string;
+  sandboxOnly?: 'SANDBOX ONLY';
 };
+
+export class TransferNotFoundError extends Error {
+  public constructor(reference: string) {
+    super(`Transfer ${reference} was not found`);
+    this.name = 'TransferNotFoundError';
+  }
+}
 
 export class PaystackApiError extends Error {
   public constructor(

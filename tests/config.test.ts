@@ -7,7 +7,7 @@ describe('loadConfig', () => {
     expect(loadConfig({
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
-    })).toMatchObject({ NODE_ENV: 'development', PORT: 3_000, COLLECTION_MODE: 'sandbox' });
+    })).toMatchObject({ NODE_ENV: 'development', PORT: 3_000, COLLECTION_MODE: 'sandbox', PAYOUT_MODE: 'sandbox' });
     expect(loadConfig({
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
@@ -30,6 +30,16 @@ describe('loadConfig', () => {
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: '<PAYSTACK_SECRET_KEY>',
     })).toThrow(/PAYSTACK_SECRET_KEY/);
+  });
+
+  it('accepts sandbox and Paystack payout modes', () => {
+    const environment = {
+      DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
+      PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
+    };
+    expect(loadConfig({ ...environment, PAYOUT_MODE: 'sandbox' }).PAYOUT_MODE).toBe('sandbox');
+    expect(loadConfig({ ...environment, PAYOUT_MODE: 'paystack' }).PAYOUT_MODE).toBe('paystack');
+    expect(() => loadConfig({ ...environment, PAYOUT_MODE: 'live' })).toThrow(/PAYOUT_MODE/);
   });
 
   it('keeps JWT_SECRET optional for utility scripts and enforces its minimum when supplied', () => {

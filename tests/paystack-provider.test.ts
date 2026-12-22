@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { PaystackProvider } from '../src/providers/paystack-provider.js';
+import { createPaymentProvider, PaystackProvider } from '../src/providers/paystack-provider.js';
 import { PaystackApiError, PaystackDedicatedAccountUnavailableError } from '../src/providers/payment-provider.js';
 
 const TEST_KEY = '<PAYSTACK_SECRET_KEY>';
@@ -103,6 +103,19 @@ describe('PaystackProvider API methods', () => {
       PaystackDedicatedAccountUnavailableError,
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps real Paystack account resolve while routing sandbox payouts without Paystack calls', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => responseWith({ account_number: '0001234567', account_name: 'Test Person' }));
+    const routedProvider = createPaymentProvider({ PAYSTACK_SECRET_KEY: TEST_KEY, COLLECTION_MODE: 'sandbox', PAYOUT_MODE: 'sandbox' }, fetchMock);
+    await expect(routedProvider.resolveAccount({ accountNumber: '0001234567', bankCode: '058' })).resolves.toMatchObject({ accountName: 'Test Person' });
+    const recipient = await routedProvider.createTransferRecipient({ name: 'Test Person', accountNumber: '0001234567', bankCode: '058' });
+    expect(recipient.recipientCode).toMatch(/^SANDBOX_RCP_/);
+    expect(recipient.sandboxOnly).toBe('SANDBOX ONLY');
+    const transfer = await routedProvider.initiateTransfer({ amountKobo: 100, recipientCode: recipient.recipientCode, reference: 'paysplit_transfer_0001' });
+    expect(transfer.transferCode).toMatch(/^SANDBOX_TR_/);
+    expect(transfer.sandboxOnly).toBe('SANDBOX ONLY');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('does not include response bodies or authorization material in API errors', async () => {

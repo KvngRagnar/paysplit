@@ -23,6 +23,7 @@ class MemorySplitRepository implements SplitRepository {
   allocations: Array<{ id: string; destinationType: string; beneficiaryId: string | null; amountKobo: number; status: string; skipReason: string | null }> = [];
   transfers: TransferRecord[] = [];
   reversed: string[] = [];
+  settled: string[] = [];
   webhookKeys = new Set<string>();
   availableBalanceKobo = 0;
   recipientCode: string | null = 'RCP_1';
@@ -64,6 +65,7 @@ class MemorySplitRepository implements SplitRepository {
     if (row.status !== 'PENDING' && !(row.status === 'SUCCESS' && next === 'REVERSED')) return { duplicate: true, transfer: row };
     row.status = next; row.providerTransferCode = transferCode ?? row.providerTransferCode;
     if (next === 'FAILED' || next === 'REVERSED') this.reversed.push(reference);
+    if (next === 'SUCCESS') this.settled.push(reference);
     return { duplicate: false, transfer: row };
   }
   async markRunFinished(): Promise<void> {}
@@ -260,8 +262,40 @@ describe('split orchestration', () => {
   it('sandbox pay-in is authenticated and clearly labeled', async () => {
     const { app } = setup();
     const response = await app.inject({ method: 'POST', url: '/sandbox/pay-in', payload: { amountKobo: 1000, reference: 'demo-1' }, headers: { authorization: 'Bearer token', 'idempotency-key': 'demo-1' } });
-    expect(response.statusCode).toBe(202); expect(response.json().sandboxOnly).toBe(true);
+    expect(response.statusCode).toBe(202); expect(response.json().sandboxOnly).toBe('SANDBOX ONLY');
     const unauthorized = await app.inject({ method: 'POST', url: '/sandbox/pay-in', payload: { amountKobo: 1000, reference: 'demo-2' } });
     expect(unauthorized.statusCode).toBe(401);
+  });
+
+  it('settles sandbox transfers through the webhook once and posts settlement state', async () => {
+    const { app, repository, split } = setup();
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'sandbox-settle-success', accountNumber: acct, amountKobo: 500 });
+    const transfer = repository.transfers[0]!;
+    const path = `/sandbox/transfers/${transfer.reference}/settle`;
+    const first = await app.inject({ method: 'POST', url: path, payload: { outcome: 'success' }, headers: { authorization: 'Bearer token' } });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ sandboxOnly: 'SANDBOX ONLY', duplicate: false });
+    expect(transfer.status).toBe('SUCCESS');
+    expect(repository.settled).toEqual([transfer.reference]);
+    const duplicate = await app.inject({ method: 'POST', url: path, payload: { outcome: 'success' }, headers: { authorization: 'Bearer token' } });
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().duplicate).toBe(true);
+    expect(repository.settled).toEqual([transfer.reference]);
+  });
+
+  it('settles sandbox transfer failures through the webhook and posts a reversal', async () => {
+    const { app, repository, split } = setup();
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'sandbox-settle-failed', accountNumber: acct, amountKobo: 500 });
+    const transfer = repository.transfers[0]!;
+    const response = await app.inject({
+      method: 'POST', url: `/sandbox/transfers/${transfer.reference}/settle`, payload: { outcome: 'failed', reason: 'sandbox test failure' },
+      headers: { authorization: 'Bearer token' },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().sandboxOnly).toBe('SANDBOX ONLY');
+    expect(transfer.status).toBe('FAILED');
+    expect(repository.reversed).toEqual([transfer.reference]);
   });
 });

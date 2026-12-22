@@ -12,6 +12,7 @@ import {
   type TransferResult,
 } from './payment-provider.js';
 import { SandboxCollectionProvider } from './sandbox-collection-provider.js';
+import { SandboxPayoutProvider } from './sandbox-payout-provider.js';
 
 const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
@@ -164,5 +165,23 @@ export class PaystackProvider implements PaymentProvider {
   }
 }
 
-export const createPaymentProvider = (config: Pick<AppConfig, 'PAYSTACK_SECRET_KEY' | 'COLLECTION_MODE'>): PaymentProvider =>
-  new PaystackProvider(config.PAYSTACK_SECRET_KEY, config.COLLECTION_MODE);
+type TransferProvider = Pick<PaymentProvider, 'createTransferRecipient' | 'initiateTransfer' | 'verifyTransfer'>;
+
+class PaymentProviderWithSandboxPayout implements PaymentProvider {
+  public constructor(private readonly paystack: PaystackProvider, private readonly payout: TransferProvider) {}
+  public resolveAccount(input: Parameters<PaymentProvider['resolveAccount']>[0]): ReturnType<PaymentProvider['resolveAccount']> { return this.paystack.resolveAccount(input); }
+  public createTransferRecipient(input: Parameters<PaymentProvider['createTransferRecipient']>[0]): ReturnType<PaymentProvider['createTransferRecipient']> { return this.payout.createTransferRecipient(input); }
+  public initiateTransfer(input: Parameters<PaymentProvider['initiateTransfer']>[0]): ReturnType<PaymentProvider['initiateTransfer']> { return this.payout.initiateTransfer(input); }
+  public verifyTransfer(reference: string): ReturnType<PaymentProvider['verifyTransfer']> { return this.payout.verifyTransfer(reference); }
+  public verifyWebhookSignature(rawBody: Buffer, signature: string): boolean { return this.paystack.verifyWebhookSignature(rawBody, signature); }
+  public signSandboxWebhook(rawBody: Buffer): string { return this.paystack.signSandboxWebhook(rawBody); }
+  public provisionCollectionAccount(userId: string): ReturnType<PaymentProvider['provisionCollectionAccount']> { return this.paystack.provisionCollectionAccount(userId); }
+}
+
+export const createPaymentProvider = (
+  config: Pick<AppConfig, 'PAYSTACK_SECRET_KEY' | 'COLLECTION_MODE' | 'PAYOUT_MODE'>,
+  fetchImpl: typeof fetch = fetch,
+): PaymentProvider => {
+  const paystack = new PaystackProvider(config.PAYSTACK_SECRET_KEY, config.COLLECTION_MODE, fetchImpl);
+  return config.PAYOUT_MODE === 'sandbox' ? new PaymentProviderWithSandboxPayout(paystack, new SandboxPayoutProvider()) : paystack;
+};

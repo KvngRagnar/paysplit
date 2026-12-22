@@ -70,7 +70,7 @@ const start = async (): Promise<void> => {
   );
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
-  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV);
+  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV, config.PAYOUT_MODE);
   registerKycRoutes(app, kycService, authService);
   registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
   app.addHook('onClose', async () => {

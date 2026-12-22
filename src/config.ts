@@ -5,6 +5,7 @@ const configSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65_535).default(3000),
   DATABASE_URL: z.string().min(1),
   PAYSTACK_SECRET_KEY: z.string().min(9).startsWith('sk_test_'),
+  PAYOUT_MODE: z.enum(['sandbox', 'paystack']).default('sandbox'),
   PREMBLY_API_KEY: z.string().min(1).optional(),
   COLLECTION_MODE: z.enum(['sandbox', 'paystack_dva']).default('sandbox'),
   JWT_SECRET: z.string().min(32).optional(),

@@ -5,6 +5,16 @@ import type { ActiveRule, SplitRepository, SplitRunRecord, TransferRecord } from
 type Tx = Prisma.TransactionClient;
 type OwnerRow = { userId: string; kycTier: number };
 type BeneficiaryRow = { id: string; name: string; accountNumber: string; bankCode: string; recipientCode: string | null };
+type SplitRunDbRow = Omit<SplitRunRecord, 'amountKobo'> & { amountKobo: bigint };
+type TransferDbRow = Omit<TransferRecord, 'amountKobo'> & { amountKobo: bigint };
+
+const safeKoboNumber = (amount: bigint): number => {
+  const value = Number(amount);
+  if (!Number.isSafeInteger(value)) throw new RangeError('Kobo amount exceeds the safe integer range');
+  return value;
+};
+
+const transferRecord = (row: TransferDbRow): TransferRecord => ({ ...row, amountKobo: safeKoboNumber(row.amountKobo) });
 
 export class PrismaSplitRepository implements SplitRepository {
   public constructor(private readonly prisma: PrismaClient) {}
@@ -50,12 +60,13 @@ export class PrismaSplitRepository implements SplitRepository {
       `;
       if (claimed.length === 0) return null;
       const id = randomUUID();
-      const rows = await tx.$queryRaw<SplitRunRecord[]>`
+      const rows = await tx.$queryRaw<SplitRunDbRow[]>`
         INSERT INTO "SplitRun" ("id", "userId", "cycleKey", "payInReference", "amountKobo", "status", "rulesSnapshot")
         VALUES (${id}::uuid, ${userId}::uuid, ${cycleKey}, ${reference}, ${amountKobo}, ${status}, ${JSON.stringify(snapshot)}::jsonb)
         RETURNING "id", "userId", "cycleKey", "status", "amountKobo"
       `;
-      return rows[0] ?? null;
+      const run = rows[0];
+      return run === undefined ? null : { ...run, amountKobo: safeKoboNumber(run.amountKobo) };
     });
   }
 
@@ -64,7 +75,7 @@ export class PrismaSplitRepository implements SplitRepository {
       SELECT "id", "priority", "kind", "amount", "destinationType", "beneficiaryId"
       FROM "SplitRule" WHERE "userId" = ${userId}::uuid AND "active" = TRUE ORDER BY "priority", "id"
     `;
-    return rows.map((row) => ({ ...row, amount: Number(row.amount) }));
+    return rows.map((row) => ({ ...row, amount: safeKoboNumber(row.amount) }));
   }
 
   public async getBeneficiary(userId: string, beneficiaryId: string): Promise<BeneficiaryRow | null> {
@@ -105,27 +116,29 @@ export class PrismaSplitRepository implements SplitRepository {
   }
 
   public async createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord> {
-    const rows = await this.prisma.$queryRaw<TransferRecord[]>`
+    const rows = await this.prisma.$queryRaw<TransferDbRow[]>`
       INSERT INTO "Transfer" ("id", "allocationId", "beneficiaryId", "amountKobo", "reference")
       VALUES (${randomUUID()}::uuid, ${allocationId}::uuid, ${beneficiaryId}::uuid, ${amountKobo}, ${reference})
       RETURNING "id", "reference", "status", "beneficiaryId", "amountKobo", "providerTransferCode"
     `;
-    const row = rows[0]; if (row === undefined) throw new Error('Transfer insert failed'); return row;
+    const row = rows[0]; if (row === undefined) throw new Error('Transfer insert failed'); return transferRecord(row);
   }
 
   public async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {
     return this.prisma.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<Array<TransferRecord & { allocationId: string; priorStatus: string }>>`
+      const rows = await tx.$queryRaw<Array<TransferDbRow & { allocationId: string; priorStatus: string }>>`
         SELECT "transfer".*, "transfer"."status" AS "priorStatus", "transfer"."allocationId"
         FROM "Transfer" AS "transfer" WHERE "transfer"."reference" = ${reference} FOR UPDATE
       `;
-      const transfer = rows[0]; if (transfer === undefined) return { duplicate: false, transfer: null };
+      const rawTransfer = rows[0]; if (rawTransfer === undefined) return { duplicate: false, transfer: null };
+      const transfer = transferRecord(rawTransfer);
+      const allocationId = rawTransfer.allocationId;
       const next = event === 'transfer.success' ? 'SUCCESS' : event === 'transfer.failed' ? 'FAILED' : 'REVERSED';
       const valid = transfer.status === 'PENDING' && (next === 'SUCCESS' || next === 'FAILED') || transfer.status === 'SUCCESS' && next === 'REVERSED';
       if (!valid) return { duplicate: true, transfer };
       const runRows = await tx.$queryRaw<Array<{ userId: string }>>`
         SELECT "run"."userId" FROM "SplitAllocation" AS "allocation" JOIN "SplitRun" AS "run" ON "run"."id" = "allocation"."splitRunId"
-        WHERE "allocation"."id" = ${transfer.allocationId}::uuid LIMIT 1
+        WHERE "allocation"."id" = ${allocationId}::uuid LIMIT 1
       `;
       const userId = runRows[0]?.userId; if (userId === undefined) throw new Error('Transfer allocation is missing');
       if (next === 'SUCCESS') {
@@ -138,15 +151,16 @@ export class PrismaSplitRepository implements SplitRepository {
         await tx.$executeRaw`INSERT INTO "LedgerEntry" ("transactionId", "accountId", "creditKobo") VALUES (${ledgerId}::uuid, ${cash}::uuid, ${transfer.amountKobo})`;
       } else {
         if (next === 'REVERSED') await this.reverseSettlement(tx, transfer, reference, userId);
-        await this.reverseAllocation(tx, transfer.allocationId, userId, reference);
+        await this.reverseAllocation(tx, allocationId, userId, reference);
       }
-      const updated = await tx.$queryRaw<TransferRecord[]>`
+      const updated = await tx.$queryRaw<TransferDbRow[]>`
         UPDATE "Transfer" SET "status" = ${next}, "providerTransferCode" = COALESCE(${transferCode ?? null}, "providerTransferCode"),
           "failureReason" = ${reason ?? null}, "updatedAt" = CURRENT_TIMESTAMP
         WHERE "id" = ${transfer.id}::uuid
         RETURNING "id", "reference", "status", "beneficiaryId", "amountKobo", "providerTransferCode"
       `;
-      return { duplicate: false, transfer: updated[0] ?? null };
+      const updatedTransfer = updated[0];
+      return { duplicate: false, transfer: updatedTransfer === undefined ? null : transferRecord(updatedTransfer) };
     });
   }
 

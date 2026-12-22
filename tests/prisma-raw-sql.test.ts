@@ -14,6 +14,17 @@ const extractRawSql = (source: string): string[] => {
 };
 
 describe('Prisma raw SQL repositories', () => {
+  it('executes advisory lock functions through executeRaw, not queryRaw', async () => {
+    for (const path of sourceFiles) {
+      const source = await readFile(new URL(path, import.meta.url), 'utf8');
+      expect(source, `${path}: void-returning advisory locks must not use queryRaw`).not.toMatch(
+        /\$queryRaw(?:<[^>]+>)?\s*`[^`]*\bpg_advisory_(?:xact_)?lock\b/s,
+      );
+    }
+    const core = await readFile(new URL('../src/core/prisma-core-repository.ts', import.meta.url), 'utf8');
+    expect(core).toMatch(/\$executeRaw`SELECT pg_advisory_xact_lock\b/);
+  });
+
   it('quotes all table names, columns, and qualified column references', async () => {
     const schema = await readFile(new URL('../prisma/schema.prisma', import.meta.url), 'utf8');
     const schemaIdentifiers = new Set<string>();

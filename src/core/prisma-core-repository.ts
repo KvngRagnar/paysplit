@@ -100,7 +100,7 @@ export class PrismaCoreRepository implements CoreRepository {
   public async saveSplitRule(userId: string, input: SplitRuleWrite, id?: string): Promise<SplitRuleRecord | null> {
     return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
       const api = splitApi(transaction);
-      await transaction.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}))`;
+      await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}))`;
       if (id !== undefined) {
         const existing = await api.splitRule.findFirst({ where: { userId, id } });
         if (existing === null) return null;

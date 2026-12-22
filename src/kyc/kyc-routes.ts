@@ -35,7 +35,7 @@ const sendError = (reply: FastifyReply, request: FastifyRequest, error: unknown)
   if (error instanceof KycServiceError) {
     return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message, requestId: request.id } });
   }
-  return reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message: 'An internal error occurred', requestId: request.id } });
+  throw error;
 };
 
 export const registerKycRoutes = (app: FastifyInstance, service: KycService, authService: Pick<AuthService, 'authenticate'>): void => {

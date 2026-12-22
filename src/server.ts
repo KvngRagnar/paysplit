@@ -36,7 +36,18 @@ const start = async (): Promise<void> => {
     config.APP_BASE_URL ?? `http://localhost:${config.PORT}`,
   );
   const authService = new AuthService(repository, config.JWT_SECRET, resetDelivery);
-  const app = buildApp();
+  const app = buildApp({
+    level: config.NODE_ENV === 'development' ? 'info' : 'warn',
+    redact: {
+      paths: [
+        'req.headers.authorization',
+        'req.headers.cookie',
+        'req.headers["x-api-key"]',
+        'req.headers["x-paystack-signature"]',
+      ],
+      censor: '[REDACTED]',
+    },
+  });
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
   registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);
@@ -44,6 +55,7 @@ const start = async (): Promise<void> => {
   app.addHook('onClose', async () => prisma.$disconnect());
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });
+    app.log.info({ port: config.PORT }, 'PaySplit API listening');
   } catch (error) {
     app.log.error(error);
     process.exitCode = 1;

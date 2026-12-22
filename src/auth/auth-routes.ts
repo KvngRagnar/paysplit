@@ -5,7 +5,7 @@ import type { AuthUser } from './auth-repository.js';
 
 declare module 'fastify' {
   interface FastifyRequest {
-    authenticatedUser?: AuthUser;
+    user?: AuthUser;
   }
 }
 
@@ -69,15 +69,18 @@ const makeAuthRateLimiter = (): preHandlerHookHandler => {
   };
 };
 
-export const registerAuthRoutes = (app: FastifyInstance, service: AuthService): void => {
-  const rateLimit = makeAuthRateLimiter();
-  const authenticate: preHandlerHookHandler = async (request, reply): Promise<void> => {
+export const createAuthenticatePreHandler = (service: Pick<AuthService, 'authenticate'>): preHandlerHookHandler =>
+  async (request, reply): Promise<void> => {
     try {
-      request.authenticatedUser = await service.authenticate(request.headers.authorization);
+      request.user = await service.authenticate(request.headers.authorization);
     } catch (error) {
       sendError(reply, request.id, error);
     }
   };
+
+export const registerAuthRoutes = (app: FastifyInstance, service: AuthService): void => {
+  const rateLimit = makeAuthRateLimiter();
+  const authenticate = createAuthenticatePreHandler(service);
 
   app.post('/auth/signup', { preHandler: rateLimit }, async (request, reply) => {
     const parsed = parseBody(signupSchema, request, reply);
@@ -155,7 +158,7 @@ export const registerAuthRoutes = (app: FastifyInstance, service: AuthService): 
   });
 
   app.get('/me', { preHandler: authenticate }, async (request, reply) => {
-    const user = request.authenticatedUser;
+    const user = request.user;
     if (user === undefined) return sendError(reply, request.id, new AuthError(401, 'UNAUTHORIZED', 'Authentication is required'));
     return reply.code(200).send({ user: publicUser(user) });
   });

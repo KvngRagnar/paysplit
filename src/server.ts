@@ -21,7 +21,7 @@ import { registerKycRoutes } from './kyc/kyc-routes.js';
 import { PrismaReportingRepository } from './reporting/prisma-reporting-repository.js';
 import { registerReportingRoutes } from './reporting/reporting-routes.js';
 import { PgBoss } from 'pg-boss';
-import { registerTransferRetryJob } from './split/transfer-retry-job.js';
+import { schedulerErrorFields, startTransferRetryScheduler } from './split/transfer-retry-job.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -53,9 +53,16 @@ const start = async (): Promise<void> => {
     warn: (fields, message): void => { app.log.warn(fields, message); },
   });
   const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
-  const boss = new PgBoss(config.DATABASE_URL);
-  await boss.start();
-  await registerTransferRetryJob(boss, splitService);
+  let boss: PgBoss | undefined;
+  let schedulerStarted = false;
+  try {
+    boss = new PgBoss(config.DATABASE_URL);
+    schedulerStarted = await startTransferRetryScheduler(boss, splitService, {
+      error: (fields, message): void => { app.log.error(fields, message); },
+    });
+  } catch (error) {
+    app.log.error(schedulerErrorFields(error), 'pg-boss error');
+  }
   const kycService = new KycService(
     new PrismaKycRepository(prisma),
     new PremblyKycProvider(config.PREMBLY_API_KEY),
@@ -67,7 +74,7 @@ const start = async (): Promise<void> => {
   registerKycRoutes(app, kycService, authService);
   registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
   app.addHook('onClose', async () => {
-    await boss.stop();
+    if (schedulerStarted && boss !== undefined) await boss.stop();
     await prisma.$disconnect();
   });
   try {

@@ -3,19 +3,19 @@ import { PremblyKycProvider } from '../src/kyc/prembly-kyc-provider.js';
 import { KycService, type KycFaceWarning } from '../src/kyc/kyc-service.js';
 import type { KycRepository, KycStatusRecord } from '../src/kyc/kyc-repository.js';
 
-const reply = (payload: unknown): Response => new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });
+const reply = (payload: unknown, status = 200): Response => new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
 
 describe('PremblyKycProvider', () => {
   it('uses the Prembly endpoints and X-API-Key header while returning only verification flags', async () => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(reply({ status: true, response_code: '00', data: { photo: 'provider-photo' } }))
-      .mockResolvedValueOnce(reply({ status: true, response_code: '00' }))
-      .mockResolvedValueOnce(reply({ status: true, data: { liveness_checked: true, is_match: true, photo: 'provider-photo' } }));
+      .mockResolvedValueOnce(reply({ status: true, response_code: '00', data: { liveness_checked: true } }, 201))
+      .mockResolvedValueOnce(reply({ status: true, data: { is_match: true, confidence: 91, threshold: 80, reference_id: 'reference-id', photo: 'provider-photo' } }));
     const provider = new PremblyKycProvider('<PREMBLY_API_KEY>', fetchMock);
     expect(await provider.lookupNin('12345678901')).toEqual({ success: true, status: 'PASSED' });
-    await provider.enrolFace({ subjectId: 'user-id', imageBase64: 'c2FtcGxl' });
+    expect(await provider.enrolFace({ subjectId: 'user-id', imageBase64: 'c2FtcGxl' })).toMatchObject({ livenessChecked: true, httpStatus: 201 });
     expect(await provider.verifyFace({ subjectId: 'user-id', imageBase64: 'c2FtcGxl' })).toEqual({
-      livenessChecked: true, isMatch: true, httpStatus: 200, responseCode: null, errorCode: null,
+      livenessChecked: null, isMatch: true, httpStatus: 200, responseCode: null, errorCode: null,
     });
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       'https://api.prembly.com/api/v1/verification/api/nin/',
@@ -36,12 +36,21 @@ describe('PremblyKycProvider', () => {
     expect(await provider.lookupNin('12345678901')).toEqual({ success: false, status: 'FAILED' });
   });
 
+  it('preserves a genuine LIVENESS_FAILED enrollment result for the service to reject', async () => {
+    const provider = new PremblyKycProvider('<PREMBLY_API_KEY>', vi.fn<typeof fetch>().mockResolvedValue(
+      reply({ status: false, response_code: '00', error_code: 'LIVENESS_FAILED', data: { liveness_checked: false } }, 201),
+    ));
+    expect(await provider.enrolFace({ subjectId: 'user-id', imageBase64: 'c2FtcGxl' })).toMatchObject({
+      livenessChecked: false, httpStatus: 201, errorCode: 'LIVENESS_FAILED',
+    });
+  });
+
   it('warns with face diagnostics only and never logs the image or API key', async () => {
     const apiKey = '<PREMBLY_API_KEY>';
     const image = 'unique-private-image-payload';
     const fetchMock = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(reply({ status: true, response_code: '00' }))
-      .mockResolvedValueOnce(reply({ status: true, response_code: '00', data: { liveness_checked: false, is_match: true } }));
+      .mockResolvedValueOnce(reply({ status: true, response_code: '00', data: { liveness_checked: true } }, 201))
+      .mockResolvedValueOnce(reply({ status: true, response_code: '00', data: { is_match: false } }));
     const provider = new PremblyKycProvider(apiKey, fetchMock);
     const repository: KycRepository = {
       getStatus: async (): Promise<KycStatusRecord> => ({ ninStatus: 'PASSED', faceStatus: 'FAILED', status: 'FAILED', kycTier: 0 }),
@@ -55,7 +64,8 @@ describe('PremblyKycProvider', () => {
 
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toEqual({
-      step: 'verify', httpStatus: 200, responseCode: '00', errorCode: 'LIVENESS_FAILED', liveness_checked: false, is_match: true,
+      step: 'verify', errorCodeStep: 'verify', httpStatus: 200, responseCode: '00', errorCode: 'FACE_MISMATCH',
+      enrol_liveness_checked: true, verify_liveness_checked: null, is_match: false,
     });
     const logOutput = JSON.stringify(warnings);
     expect(new Headers(fetchMock.mock.calls[0]?.[1]?.headers).get('X-API-Key')).toBe(apiKey);

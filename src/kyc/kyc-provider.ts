@@ -1,7 +1,13 @@
 export type NinLookupResult = { success: boolean; status: 'PASSED' | 'FAILED' };
-export type FaceVerificationResult = {
+export type FaceEnrollmentResult = {
   livenessChecked: boolean;
+  httpStatus?: number | null;
+  responseCode?: string | number | null;
+  errorCode?: string | number | null;
+};
+export type FaceVerificationResult = {
   isMatch: boolean;
+  livenessChecked?: boolean | null;
   httpStatus?: number | null;
   responseCode?: string | number | null;
   errorCode?: string | number | null;
@@ -13,7 +19,8 @@ export type KycFaceFailureDetails = {
   httpStatus: number | null;
   responseCode: string | number | null;
   errorCode: string | number | null;
-  livenessChecked: boolean | null;
+  enrolLivenessChecked: boolean | null;
+  verifyLivenessChecked: boolean | null;
   isMatch: boolean | null;
 };
 
@@ -26,6 +33,6 @@ export class KycProviderError extends Error {
 
 export interface KycProvider {
   lookupNin(nin: string): Promise<NinLookupResult>;
-  enrolFace(input: { subjectId: string; imageBase64: string }): Promise<void>;
+  enrolFace(input: { subjectId: string; imageBase64: string }): Promise<FaceEnrollmentResult>;
   verifyFace(input: { subjectId: string; imageBase64: string }): Promise<FaceVerificationResult>;
 }

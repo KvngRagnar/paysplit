@@ -36,8 +36,10 @@ class MemoryKycRepository implements KycRepository {
 
 class FakeKycProvider implements KycProvider {
   ninSuccess = true;
-  livenessChecked = true;
+  enrollmentLivenessChecked = true;
+  enrollmentErrorCode: string | null = null;
   isMatch = true;
+  verifyCalls = 0;
   timeoutNin = false;
   seenNin: string | undefined;
   seenImage: string | undefined;
@@ -45,9 +47,12 @@ class FakeKycProvider implements KycProvider {
     this.seenNin = value; if (this.timeoutNin) throw new Error('timeout');
     return { success: this.ninSuccess, status: this.ninSuccess ? 'PASSED' : 'FAILED' };
   }
-  async enrolFace(input: { subjectId: string; imageBase64: string }): Promise<void> { void input.subjectId; this.seenImage = input.imageBase64; }
-  async verifyFace(input: { subjectId: string; imageBase64: string }): Promise<{ livenessChecked: boolean; isMatch: boolean }> {
-    void input.subjectId; this.seenImage = input.imageBase64; return { livenessChecked: this.livenessChecked, isMatch: this.isMatch };
+  async enrolFace(input: { subjectId: string; imageBase64: string }): Promise<{ livenessChecked: boolean; httpStatus: number; responseCode: string; errorCode: string | null }> {
+    void input.subjectId; this.seenImage = input.imageBase64;
+    return { livenessChecked: this.enrollmentLivenessChecked, httpStatus: 201, responseCode: '00', errorCode: this.enrollmentErrorCode };
+  }
+  async verifyFace(input: { subjectId: string; imageBase64: string }): Promise<{ isMatch: boolean }> {
+    void input.subjectId; this.seenImage = input.imageBase64; this.verifyCalls += 1; return { isMatch: this.isMatch };
   }
 }
 
@@ -92,7 +97,7 @@ describe('KYC routes', () => {
   });
 
   it('rejects liveness failure and face mismatch without raising the tier', async () => {
-    const livenessProvider = new FakeKycProvider(); livenessProvider.livenessChecked = false;
+    const livenessProvider = new FakeKycProvider(); livenessProvider.enrollmentLivenessChecked = false;
     const livenessSetup = setup(new MemoryKycRepository(), livenessProvider);
     await inject(livenessSetup.app, 'POST', '/kyc/nin', { nin });
     expect((await inject(livenessSetup.app, 'POST', '/kyc/face', { image })).statusCode).toBe(422);
@@ -103,6 +108,23 @@ describe('KYC routes', () => {
     await inject(mismatchSetup.app, 'POST', '/kyc/nin', { nin });
     expect((await inject(mismatchSetup.app, 'POST', '/kyc/face', { image })).statusCode).toBe(422);
     expect((await inject(mismatchSetup.app, 'GET', '/kyc/status')).json().kyc.kycTier).toBe(0);
+  });
+
+  it('passes when verify omits liveness_checked but enrol confirmed liveness', async () => {
+    const provider = new FakeKycProvider();
+    const { app } = setup(new MemoryKycRepository(), provider);
+    await inject(app, 'POST', '/kyc/nin', { nin });
+    const response = await inject(app, 'POST', '/kyc/face', { image });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().kyc).toMatchObject({ faceStatus: 'PASSED', kycTier: 1 });
+  });
+
+  it('rejects an enrol error code of LIVENESS_FAILED without calling verify', async () => {
+    const provider = new FakeKycProvider(); provider.enrollmentErrorCode = 'LIVENESS_FAILED';
+    const { app } = setup(new MemoryKycRepository(), provider);
+    await inject(app, 'POST', '/kyc/nin', { nin });
+    expect((await inject(app, 'POST', '/kyc/face', { image })).statusCode).toBe(422);
+    expect(provider.verifyCalls).toBe(0);
   });
 
   it('audits a provider timeout and leaves tier 0', async () => {

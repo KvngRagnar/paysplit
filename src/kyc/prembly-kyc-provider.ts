@@ -1,5 +1,13 @@
 import type { AppConfig } from '../config.js';
-import { KycProviderError, type FaceVerificationResult, type KycFaceStep, type KycProvider, type NinLookupResult } from './kyc-provider.js';
+import {
+  KycProviderError,
+  type FaceEnrollmentResult,
+  type FaceVerificationResult,
+  type KycFaceFailureDetails,
+  type KycFaceStep,
+  type KycProvider,
+  type NinLookupResult,
+} from './kyc-provider.js';
 
 const PREMBLY_BASE_URL = 'https://api.prembly.com';
 type PremblyPayload = Record<string, unknown> & { status?: unknown; response_code?: unknown; data?: unknown };
@@ -8,15 +16,31 @@ type PremblyResponse = { payload: PremblyPayload; httpStatus: number };
 const objectValue = (value: unknown): Record<string, unknown> =>
   typeof value === 'object' && value !== null ? value as Record<string, unknown> : {};
 
-const responseData = (payload: PremblyPayload): Record<string, unknown> => {
+const responseField = (payload: PremblyPayload, field: string): unknown => {
   const data = objectValue(payload.data);
-  return Object.keys(data).length > 0 ? data : payload;
+  return field in data ? data[field] : payload[field];
 };
 const codeValue = (value: unknown): string | number | null =>
   typeof value === 'string' || typeof value === 'number' ? value : null;
-const faceFields = (payload: PremblyPayload): Pick<FaceVerificationResult, 'livenessChecked' | 'isMatch'> => {
-  const data = responseData(payload);
-  return { livenessChecked: data.liveness_checked === true, isMatch: data.is_match === true };
+const verificationFields = (payload: PremblyPayload): Pick<FaceVerificationResult, 'livenessChecked' | 'isMatch'> => {
+  const liveness = responseField(payload, 'liveness_checked');
+  return {
+    livenessChecked: typeof liveness === 'boolean' ? liveness : null,
+    isMatch: responseField(payload, 'is_match') === true,
+  };
+};
+
+const failureDetails = (step: KycFaceStep, httpStatus: number | null, payload?: PremblyPayload): KycFaceFailureDetails => {
+  const liveness = payload === undefined ? undefined : responseField(payload, 'liveness_checked');
+  return {
+    step,
+    httpStatus,
+    responseCode: payload === undefined ? null : codeValue(responseField(payload, 'response_code')),
+    errorCode: payload === undefined ? null : codeValue(responseField(payload, 'error_code') ?? responseField(payload, 'code')),
+    enrolLivenessChecked: step === 'enrol' && typeof liveness === 'boolean' ? liveness : null,
+    verifyLivenessChecked: step === 'verify' && typeof liveness === 'boolean' ? liveness : null,
+    isMatch: step === 'verify' ? responseField(payload ?? {}, 'is_match') === true : null,
+  };
 };
 
 export class PremblyKycProvider implements KycProvider {
@@ -31,7 +55,7 @@ export class PremblyKycProvider implements KycProvider {
     return { success, status: success ? 'PASSED' : 'FAILED' };
   }
 
-  public async enrolFace(input: { subjectId: string; imageBase64: string }): Promise<void> {
+  public async enrolFace(input: { subjectId: string; imageBase64: string }): Promise<FaceEnrollmentResult> {
     const { payload, httpStatus } = await this.post('/api/v1/verification/biometrics/face/enroll/', {
       subject_id: input.subjectId,
       image: input.imageBase64,
@@ -40,12 +64,17 @@ export class PremblyKycProvider implements KycProvider {
       check_liveness: true,
       overwrite: true,
     }, 'enrol');
-    if (payload.status === false || (typeof payload.response_code === 'string' && payload.response_code !== '00')) {
-      throw new KycProviderError({
-        step: 'enrol', httpStatus, responseCode: codeValue(payload.response_code),
-        errorCode: codeValue(payload.error_code ?? payload.code), livenessChecked: null, isMatch: null,
-      });
+    const result: FaceEnrollmentResult = {
+      livenessChecked: responseField(payload, 'liveness_checked') === true,
+      httpStatus,
+      responseCode: codeValue(responseField(payload, 'response_code')),
+      errorCode: codeValue(responseField(payload, 'error_code') ?? responseField(payload, 'code')),
+    };
+    const errorCode = String(result.errorCode ?? result.responseCode ?? '').toUpperCase();
+    if ((payload.status === false || (typeof payload.response_code === 'string' && payload.response_code !== '00')) && errorCode !== 'LIVENESS_FAILED') {
+      throw new KycProviderError(failureDetails('enrol', httpStatus, payload));
     }
+    return result;
   }
 
   public async verifyFace(input: { subjectId: string; imageBase64: string }): Promise<FaceVerificationResult> {
@@ -55,7 +84,7 @@ export class PremblyKycProvider implements KycProvider {
       confidence_threshold: 80,
     }, 'verify');
     return {
-      ...faceFields(payload),
+      ...verificationFields(payload),
       httpStatus,
       responseCode: codeValue(payload.response_code),
       errorCode: codeValue(payload.error_code ?? payload.code),
@@ -64,7 +93,7 @@ export class PremblyKycProvider implements KycProvider {
 
   private async post(path: string, body: Record<string, unknown>, step?: KycFaceStep): Promise<PremblyResponse> {
     if (this.apiKey === undefined) {
-      if (step !== undefined) throw new KycProviderError({ step, httpStatus: null, responseCode: null, errorCode: 'CONFIG_MISSING', livenessChecked: null, isMatch: null });
+      if (step !== undefined) throw new KycProviderError({ ...failureDetails(step, null), errorCode: 'CONFIG_MISSING' });
       throw new Error('PREMBLY_API_KEY is not configured');
     }
     let response: Response;
@@ -76,7 +105,7 @@ export class PremblyKycProvider implements KycProvider {
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
-      if (step !== undefined) throw new KycProviderError({ step, httpStatus: null, responseCode: null, errorCode: 'NETWORK_ERROR', livenessChecked: null, isMatch: null });
+      if (step !== undefined) throw new KycProviderError({ ...failureDetails(step, null), errorCode: 'NETWORK_ERROR' });
       throw new Error('Prembly request failed');
     }
     let payload: PremblyPayload;
@@ -85,15 +114,12 @@ export class PremblyKycProvider implements KycProvider {
       if (typeof parsed !== 'object' || parsed === null) throw new Error('Prembly response invalid');
       payload = parsed as PremblyPayload;
     } catch {
-      if (step !== undefined) throw new KycProviderError({ step, httpStatus: response.status, responseCode: null, errorCode: 'INVALID_RESPONSE', livenessChecked: null, isMatch: null });
+      if (step !== undefined) throw new KycProviderError({ ...failureDetails(step, response.status), errorCode: 'INVALID_RESPONSE' });
       throw new Error('Prembly response invalid');
     }
     if (!response.ok) {
       if (step !== undefined) {
-        throw new KycProviderError({
-          step, httpStatus: response.status, responseCode: codeValue(payload.response_code),
-          errorCode: codeValue(payload.error_code ?? payload.code), ...faceFields(payload),
-        });
+        throw new KycProviderError(failureDetails(step, response.status, payload));
       }
       throw new Error('Prembly request failed');
     }

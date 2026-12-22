@@ -14,6 +14,7 @@
 - Reference secrets only by variable name through the zod-validated config module, and keep .env.example updated with names only.
 - Never log request bodies containing passwords, tokens, BVN/NIN, or card or account data. Mask personal data in logs.
 - If a secret seems to be needed, stop and tell me the variable name to set myself.
+- Demo scripts may read a throwaway DEMO_PASSWORD from the process environment only; it is never hardcoded, logged or stored in a file.
 
 # Ledger rules (strict)
 - The money record is an append-only double-entry ledger: every transaction has two or more entries, and the debits must equal the credits exactly. Enforce this in the database (constraint or trigger) as well as in code.

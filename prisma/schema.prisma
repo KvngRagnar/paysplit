@@ -33,6 +33,11 @@ enum SplitRuleKind {
   PERCENTAGE
 }
 
+enum SplitDestinationType {
+  BENEFICIARY
+  SAVINGS
+}
+
 model User {
   id                  String               @id @default(uuid()) @db.Uuid
   email               String               @unique
@@ -48,6 +53,9 @@ model User {
   refreshTokens       RefreshToken[]
   passwordResetTokens PasswordResetToken[]
   auditLogs           AuditLog[]
+  beneficiaries       Beneficiary[]
+  payCycleSetting     PayCycleSetting?
+  collectionAccount   CollectionAccount?
 }
 
 model Wallet {
@@ -106,16 +114,18 @@ model LedgerEntry {
 }
 
 model SplitRule {
-  id          String        @id @default(uuid()) @db.Uuid
-  userId      String        @db.Uuid
-  destination String
-  kind        SplitRuleKind
-  amount      BigInt
-  priority    Int           @default(0)
-  active      Boolean       @default(true)
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
-  user        User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  id              String               @id @default(uuid()) @db.Uuid
+  userId          String               @db.Uuid
+  destinationType SplitDestinationType
+  beneficiaryId   String?              @db.Uuid
+  kind            SplitRuleKind
+  amount          BigInt
+  priority        Int                  @default(0)
+  active          Boolean              @default(true)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  user            User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  beneficiary     Beneficiary?         @relation(fields: [beneficiaryId], references: [id], onDelete: Restrict)
 
   // The kind-dependent amount CHECK is enforced by the hardening migration.
   @@index([userId, active, priority])
@@ -173,4 +183,44 @@ model AuditLog {
 
   @@index([actorUserId, createdAt])
   @@index([requestId])
+}
+
+model Beneficiary {
+  id                   String       @id @default(uuid()) @db.Uuid
+  userId               String       @db.Uuid
+  name                 String
+  bankCode             String
+  accountLast4         String       @db.VarChar(4)
+  accountNumber        String       @db.Text
+  accountName          String
+  paystackRecipientCode String?
+  verifiedAt           DateTime?
+  createdAt            DateTime     @default(now())
+  deletedAt            DateTime?
+  user                 User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  splitRules           SplitRule[]
+
+  @@index([userId, deletedAt])
+}
+
+model PayCycleSetting {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @unique @db.Uuid
+  dayOfMonth Int
+  enabled     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+  user        User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+model CollectionAccount {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @unique @db.Uuid
+  provider      String
+  accountNumber String   @db.Text
+  bankName      String
+  label         String
+  mode          String
+  createdAt     DateTime @default(now())
+  user          User     @relation(fields: [userId], references: [id], onDelete: Restrict)
 }

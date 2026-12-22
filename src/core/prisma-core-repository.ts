@@ -154,20 +154,20 @@ export class PrismaCoreRepository implements CoreRepository {
 
   public async listWalletBalances(userId: string): Promise<WalletBalanceRecord[]> {
     return this.prisma.$queryRaw<WalletBalanceRecord[]>`
-      SELECT w."id", w."type", w."currency",
+      SELECT "wallet"."id", "wallet"."type", "wallet"."currency",
              COALESCE(SUM(
-               CASE WHEN account."normalSide" = 'DEBIT'
-                 THEN entry."debitKobo" - entry."creditKobo"
-                 ELSE entry."creditKobo" - entry."debitKobo"
+               CASE WHEN "ledgerAccount"."normalSide" = 'DEBIT'
+                 THEN "entry"."debitKobo" - "entry"."creditKobo"
+                 ELSE "entry"."creditKobo" - "entry"."debitKobo"
                END
              ), 0)::text AS "balanceKobo"
-      FROM "Wallet" AS w
-      LEFT JOIN "LedgerAccount" AS account
-        ON account."walletId" = w."id" AND account."userId" = ${userId}::uuid
-      LEFT JOIN "LedgerEntry" AS entry ON entry."accountId" = account."id"
-      WHERE w."userId" = ${userId}::uuid
-      GROUP BY w."id", w."type", w."currency"
-      ORDER BY w."type", w."currency"
+      FROM "Wallet" AS "wallet"
+      LEFT JOIN "LedgerAccount" AS "ledgerAccount"
+        ON "ledgerAccount"."walletId" = "wallet"."id" AND "ledgerAccount"."userId" = ${userId}::uuid
+      LEFT JOIN "LedgerEntry" AS "entry" ON "entry"."accountId" = "ledgerAccount"."id"
+      WHERE "wallet"."userId" = ${userId}::uuid
+      GROUP BY "wallet"."id", "wallet"."type", "wallet"."currency"
+      ORDER BY "wallet"."type", "wallet"."currency"
     `;
   }
 

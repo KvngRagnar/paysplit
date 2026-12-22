@@ -31,9 +31,10 @@ const createLedgerTransaction = async (
 ): Promise<{ id: string; debitAccountId: string; creditAccountId: string }> => {
   const [debitAccountId, creditAccountId] = await createLedgerAccounts(transaction);
   const ledgerTransactionId = randomUUID();
+  const idempotencyKey = `ledger-check-${randomUUID()}`;
   await transaction.$executeRaw`
     INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "currency")
-    VALUES (${ledgerTransactionId}::uuid, ${`ledger-check-${randomUUID()}`}, 'ledger-integration-check', 'NGN')
+    VALUES (${ledgerTransactionId}::uuid, ${idempotencyKey}, 'ledger-integration-check', 'NGN')
   `;
   return { id: ledgerTransactionId, debitAccountId, creditAccountId };
 };

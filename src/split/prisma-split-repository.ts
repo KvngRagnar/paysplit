@@ -11,9 +11,9 @@ export class PrismaSplitRepository implements SplitRepository {
 
   public async findCollectionOwner(accountNumber: string): Promise<OwnerRow | null> {
     const rows = await this.prisma.$queryRaw<OwnerRow[]>`
-      SELECT account."userId", user."kycTier" FROM "CollectionAccount" AS account
-      JOIN "User" AS user ON user."id" = account."userId"
-      WHERE account."accountNumber" = ${accountNumber} LIMIT 1
+      SELECT "collection"."userId", "owner"."kycTier" FROM "CollectionAccount" AS "collection"
+      JOIN "User" AS "owner" ON "owner"."id" = "collection"."userId"
+      WHERE "collection"."accountNumber" = ${accountNumber} LIMIT 1
     `;
     return rows[0] ?? null;
   }
@@ -26,9 +26,10 @@ export class PrismaSplitRepository implements SplitRepository {
   public async postPayIn(userId: string, reference: string, amountKobo: number): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const id = randomUUID();
+      const idempotencyKey = `pay-in:${reference}`;
       const inserted = await tx.$queryRaw<Array<{ id: string }>>`
         INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency")
-        VALUES (${id}::uuid, ${`pay-in:${reference}`}, 'PAY_IN', ${reference}, 'NGN')
+        VALUES (${id}::uuid, ${idempotencyKey}, 'PAY_IN', ${reference}, 'NGN')
         ON CONFLICT ("idempotencyKey") DO NOTHING RETURNING "id"
       `;
       if (inserted.length === 0) return false;
@@ -89,9 +90,10 @@ export class PrismaSplitRepository implements SplitRepository {
       `;
       if (amountKobo === 0) return;
       const ledgerId = randomUUID();
+      const idempotencyKey = `split:${allocationId}`;
       await tx.$executeRaw`
         INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency")
-        VALUES (${ledgerId}::uuid, ${`split:${allocationId}`}, 'SPLIT_ALLOCATION', ${allocationId}, 'NGN')
+        VALUES (${ledgerId}::uuid, ${idempotencyKey}, 'SPLIT_ALLOCATION', ${allocationId}, 'NGN')
       `;
       const available = await this.ensureWalletAccount(tx, (await this.runUser(tx, runId)), 'AVAILABLE');
       const destination = destinationType === 'SAVINGS'
@@ -114,21 +116,22 @@ export class PrismaSplitRepository implements SplitRepository {
   public async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {
     return this.prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<Array<TransferRecord & { allocationId: string; priorStatus: string }>>`
-        SELECT transfer.*, transfer."status" AS "priorStatus", transfer."allocationId"
-        FROM "Transfer" AS transfer WHERE transfer."reference" = ${reference} FOR UPDATE
+        SELECT "transfer".*, "transfer"."status" AS "priorStatus", "transfer"."allocationId"
+        FROM "Transfer" AS "transfer" WHERE "transfer"."reference" = ${reference} FOR UPDATE
       `;
       const transfer = rows[0]; if (transfer === undefined) return { duplicate: false, transfer: null };
       const next = event === 'transfer.success' ? 'SUCCESS' : event === 'transfer.failed' ? 'FAILED' : 'REVERSED';
       const valid = transfer.status === 'PENDING' && (next === 'SUCCESS' || next === 'FAILED') || transfer.status === 'SUCCESS' && next === 'REVERSED';
       if (!valid) return { duplicate: true, transfer };
       const runRows = await tx.$queryRaw<Array<{ userId: string }>>`
-        SELECT run."userId" FROM "SplitAllocation" AS allocation JOIN "SplitRun" AS run ON run."id" = allocation."splitRunId"
-        WHERE allocation."id" = ${transfer.allocationId}::uuid LIMIT 1
+        SELECT "run"."userId" FROM "SplitAllocation" AS "allocation" JOIN "SplitRun" AS "run" ON "run"."id" = "allocation"."splitRunId"
+        WHERE "allocation"."id" = ${transfer.allocationId}::uuid LIMIT 1
       `;
       const userId = runRows[0]?.userId; if (userId === undefined) throw new Error('Transfer allocation is missing');
       if (next === 'SUCCESS') {
         const ledgerId = randomUUID();
-        await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${`transfer-settled:${reference}`}, 'TRANSFER_SETTLED', ${reference}, 'NGN')`;
+        const idempotencyKey = `transfer-settled:${reference}`;
+        await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${idempotencyKey}, 'TRANSFER_SETTLED', ${reference}, 'NGN')`;
         const payable = await this.ensureLedgerAccount(tx, userId, null, 'BENEFICIARY_PAYOUT_PAYABLE', 'CREDIT');
         const cash = await this.ensureLedgerAccount(tx, null, null, 'PROVIDER_SETTLEMENT_CASH', 'DEBIT');
         await tx.$executeRaw`INSERT INTO "LedgerEntry" ("transactionId", "accountId", "debitKobo") VALUES (${ledgerId}::uuid, ${payable}::uuid, ${transfer.amountKobo})`;
@@ -195,10 +198,12 @@ export class PrismaSplitRepository implements SplitRepository {
   }
 
   private async reverseAllocation(tx: Tx, allocationId: string, userId: string, reference: string): Promise<void> {
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "LedgerTransaction" WHERE "idempotencyKey" = ${`split:${allocationId}`}`;
+    const allocationKey = `split:${allocationId}`;
+    const reversalKey = `transfer-reversal:${reference}`;
+    const rows = await tx.$queryRaw<Array<{ id: string }>>`SELECT "id" FROM "LedgerTransaction" WHERE "idempotencyKey" = ${allocationKey}`;
     if (rows[0] === undefined) return;
     const ledgerId = randomUUID();
-    await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${`transfer-reversal:${reference}`}, 'TRANSFER_REVERSAL', ${reference}, 'NGN')`;
+    await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${reversalKey}, 'TRANSFER_REVERSAL', ${reference}, 'NGN')`;
     const available = await this.ensureWalletAccount(tx, userId, 'AVAILABLE');
     const payable = await this.ensureLedgerAccount(tx, userId, null, 'BENEFICIARY_PAYOUT_PAYABLE', 'CREDIT');
     const amountRows = await tx.$queryRaw<Array<{ amountKobo: bigint }>>`SELECT "amountKobo" FROM "SplitAllocation" WHERE "id" = ${allocationId}::uuid`;
@@ -209,7 +214,8 @@ export class PrismaSplitRepository implements SplitRepository {
 
   private async reverseSettlement(tx: Tx, transfer: TransferRecord, reference: string, userId: string): Promise<void> {
     const ledgerId = randomUUID();
-    await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${`transfer-settlement-reversal:${reference}`}, 'TRANSFER_SETTLEMENT_REVERSAL', ${reference}, 'NGN')`;
+    const idempotencyKey = `transfer-settlement-reversal:${reference}`;
+    await tx.$executeRaw`INSERT INTO "LedgerTransaction" ("id", "idempotencyKey", "source", "sourceReference", "currency") VALUES (${ledgerId}::uuid, ${idempotencyKey}, 'TRANSFER_SETTLEMENT_REVERSAL', ${reference}, 'NGN')`;
     const payable = await this.ensureLedgerAccount(tx, userId, null, 'BENEFICIARY_PAYOUT_PAYABLE', 'CREDIT');
     const cash = await this.ensureLedgerAccount(tx, null, null, 'PROVIDER_SETTLEMENT_CASH', 'DEBIT');
     await tx.$executeRaw`INSERT INTO "LedgerEntry" ("transactionId", "accountId", "debitKobo") VALUES (${ledgerId}::uuid, ${cash}::uuid, ${transfer.amountKobo})`;

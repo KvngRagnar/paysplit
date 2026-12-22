@@ -18,6 +18,8 @@ import { PremblyKycProvider } from './kyc/prembly-kyc-provider.js';
 import { PrismaKycRepository } from './kyc/prisma-kyc-repository.js';
 import { KycService } from './kyc/kyc-service.js';
 import { registerKycRoutes } from './kyc/kyc-routes.js';
+import { PrismaReportingRepository } from './reporting/prisma-reporting-repository.js';
+import { registerReportingRoutes } from './reporting/reporting-routes.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -56,6 +58,7 @@ const start = async (): Promise<void> => {
   registerCoreRoutes(app, coreService, authService);
   registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);
   registerKycRoutes(app, kycService, authService);
+  registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
   app.addHook('onClose', async () => prisma.$disconnect());
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });

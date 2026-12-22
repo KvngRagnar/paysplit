@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { buildApp } from '../src/app.js';
 import { AuthError } from '../src/auth/auth-service.js';
 import type { AuthUser } from '../src/auth/auth-repository.js';
 import { registerCoreRoutes } from '../src/core/core-routes.js';
@@ -124,6 +125,26 @@ describe('core domain routes', () => {
     const provisioned = await call(app, 'POST', '/collection-account');
     expect(provisioned.statusCode).toBe(201); expect(provisioned.body).toContain('SANDBOX ONLY');
     expect((await call(app, 'GET', '/collection-account')).statusCode).toBe(200);
+  });
+  it('logs unexpected split-rule repository errors and returns the generic internal error', async () => {
+    const logs: string[] = [];
+    const app = buildApp({ level: 'error', stream: { write: (chunk: string): void => { logs.push(chunk); } } });
+    apps.push(app);
+    const repository = new MemoryRepository();
+    repository.saveSplitRule = async (): Promise<SplitRuleRecord | null> => { throw new Error('Unexpected split rule write failure 77777'); };
+    const service = new CoreService(repository, { resolveAccount: async ({ accountNumber }: { accountNumber: string }): Promise<{ accountNumber: string; accountName: string }> => ({ accountNumber, accountName: 'Resolved Account Name' }) });
+    registerCoreRoutes(app, service, { authenticate: async () => userFor(userA) });
+
+    const response = await call(app, 'POST', '/split-rules', { destinationType: 'SAVINGS', kind: 'FIXED', amount: 77777, priority: 0, active: true });
+    expect(response.statusCode).toBe(500);
+    expect(response.json().error).toMatchObject({ code: 'INTERNAL_ERROR', message: 'An internal error occurred' });
+    const output = logs.join('');
+    expect(output).toContain('requestId');
+    expect(output).toContain('/split-rules');
+    expect(output).toContain('Error');
+    expect(output).toContain('Unexpected split rule write failure');
+    expect(output).toContain('stack');
+    expect(output).not.toContain('77777');
   });
   it('requires authentication and rejects unresolved beneficiary accounts', async () => {
     const { app } = setup();

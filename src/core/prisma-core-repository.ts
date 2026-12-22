@@ -13,6 +13,22 @@ import {
   type WalletBalanceRecord,
 } from './core-repository.js';
 
+type SplitPrismaApi = {
+  splitRule: {
+    findMany(args: { where: { userId: string }; orderBy: Array<Record<string, 'asc' | 'desc'>> }): Promise<SplitRuleRecord[]>;
+    findFirst(args: { where: { userId: string; id?: string } }): Promise<SplitRuleRecord | null>;
+    aggregate(args: { where: Record<string, unknown>; _sum: { amount: true } }): Promise<{ _sum: { amount: bigint | null } }>;
+    create(args: { data: Record<string, unknown> }): Promise<SplitRuleRecord>;
+    updateMany(args: { where: { userId: string; id: string }; data: Record<string, unknown> }): Promise<{ count: number }>;
+    deleteMany(args: { where: { userId: string; id: string } }): Promise<{ count: number }>;
+  };
+  beneficiary: {
+    findFirst(args: { where: { userId: string; id: string; deletedAt: null }; select: { id: true } }): Promise<{ id: string } | null>;
+  };
+};
+
+const splitApi = (client: Prisma.TransactionClient | PrismaClient): SplitPrismaApi => client as unknown as SplitPrismaApi;
+
 export class PrismaCoreRepository implements CoreRepository {
   public constructor(private readonly prisma: PrismaClient) {}
 
@@ -74,82 +90,54 @@ export class PrismaCoreRepository implements CoreRepository {
   }
 
   public async listSplitRules(userId: string): Promise<SplitRuleRecord[]> {
-    return this.prisma.$queryRaw<SplitRuleRecord[]>`
-      SELECT "id", "userId", "destinationType", "beneficiaryId", "kind", "amount", "priority", "active", "createdAt", "updatedAt"
-      FROM "SplitRule" WHERE "userId" = ${userId}::uuid
-      ORDER BY "priority", "id"
-    `;
+    return splitApi(this.prisma).splitRule.findMany({ where: { userId }, orderBy: [{ priority: 'asc' }, { id: 'asc' }] });
   }
 
   public async findSplitRule(userId: string, id: string): Promise<SplitRuleRecord | null> {
-    const rows = await this.prisma.$queryRaw<SplitRuleRecord[]>`
-      SELECT "id", "userId", "destinationType", "beneficiaryId", "kind", "amount", "priority", "active", "createdAt", "updatedAt"
-      FROM "SplitRule" WHERE "userId" = ${userId}::uuid AND "id" = ${id}::uuid
-      LIMIT 1
-    `;
-    return rows[0] ?? null;
+    return splitApi(this.prisma).splitRule.findFirst({ where: { userId, id } });
   }
 
   public async saveSplitRule(userId: string, input: SplitRuleWrite, id?: string): Promise<SplitRuleRecord | null> {
     return this.prisma.$transaction(async (transaction: Prisma.TransactionClient) => {
+      const api = splitApi(transaction);
       await transaction.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${userId}))`;
       if (id !== undefined) {
-        const existing = await transaction.$queryRaw<Array<{ id: string }>>`
-          SELECT "id" FROM "SplitRule" WHERE "userId" = ${userId}::uuid AND "id" = ${id}::uuid LIMIT 1
-        `;
-        if (existing.length === 0) return null;
+        const existing = await api.splitRule.findFirst({ where: { userId, id } });
+        if (existing === null) return null;
       }
       if (input.destinationType === 'BENEFICIARY') {
-        const beneficiaries = await transaction.$queryRaw<Array<{ id: string }>>`
-          SELECT "id" FROM "Beneficiary"
-          WHERE "userId" = ${userId}::uuid AND "id" = ${input.beneficiaryId}::uuid AND "deletedAt" IS NULL
-          LIMIT 1
-        `;
-        if (beneficiaries.length === 0) throw new CoreRepositoryError('BENEFICIARY_NOT_FOUND');
+        const beneficiary = await api.beneficiary.findFirst({
+          where: { userId, id: input.beneficiaryId ?? '', deletedAt: null }, select: { id: true },
+        });
+        if (beneficiary === null) throw new CoreRepositoryError('BENEFICIARY_NOT_FOUND');
       }
 
       if (input.active && input.kind === 'PERCENTAGE') {
-        const totals = id === undefined
-          ? await transaction.$queryRaw<Array<{ total: string }>>`
-              SELECT COALESCE(SUM("amount"), 0)::text AS "total" FROM "SplitRule"
-              WHERE "userId" = ${userId}::uuid AND "active" = TRUE AND "kind" = 'PERCENTAGE'
-            `
-          : await transaction.$queryRaw<Array<{ total: string }>>`
-              SELECT COALESCE(SUM("amount"), 0)::text AS "total" FROM "SplitRule"
-              WHERE "userId" = ${userId}::uuid AND "active" = TRUE AND "kind" = 'PERCENTAGE' AND "id" <> ${id}::uuid
-            `;
-        if (BigInt(totals[0]?.total ?? '0') + input.amount > 10_000n) {
+        const totals = await api.splitRule.aggregate({
+          where: {
+            userId,
+            active: true,
+            kind: 'PERCENTAGE',
+            ...(id === undefined ? {} : { id: { not: id } }),
+          },
+          _sum: { amount: true },
+        });
+        if ((totals._sum.amount ?? 0n) + input.amount > 10_000n) {
           throw new CoreRepositoryError('PERCENTAGE_LIMIT');
         }
       }
 
-      const rows = id === undefined
-        ? await transaction.$queryRaw<SplitRuleRecord[]>`
-            INSERT INTO "SplitRule" (
-              "id", "userId", "destinationType", "beneficiaryId", "kind", "amount", "priority", "active", "createdAt", "updatedAt"
-            ) VALUES (
-              ${randomUUID()}::uuid, ${userId}::uuid, ${input.destinationType}::"SplitDestinationType",
-              ${input.beneficiaryId}::uuid, ${input.kind}::"SplitRuleKind", ${input.amount}, ${input.priority}, ${input.active}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-            )
-            RETURNING "id", "userId", "destinationType", "beneficiaryId", "kind", "amount", "priority", "active", "createdAt", "updatedAt"
-          `
-        : await transaction.$queryRaw<SplitRuleRecord[]>`
-            UPDATE "SplitRule"
-            SET "destinationType" = ${input.destinationType}::"SplitDestinationType", "beneficiaryId" = ${input.beneficiaryId}::uuid,
-                "kind" = ${input.kind}::"SplitRuleKind", "amount" = ${input.amount}, "priority" = ${input.priority},
-                "active" = ${input.active}, "updatedAt" = CURRENT_TIMESTAMP
-            WHERE "userId" = ${userId}::uuid AND "id" = ${id}::uuid
-            RETURNING "id", "userId", "destinationType", "beneficiaryId", "kind", "amount", "priority", "active", "createdAt", "updatedAt"
-          `;
-      return rows[0] ?? null;
+      const data = { ...input, ...(id === undefined ? { userId } : {}), updatedAt: new Date() };
+      if (id === undefined) return api.splitRule.create({ data });
+      const updated = await api.splitRule.updateMany({ where: { userId, id }, data });
+      if (updated.count !== 1) return null;
+      return api.splitRule.findFirst({ where: { userId, id } });
     });
   }
 
   public async deleteSplitRule(userId: string, id: string): Promise<boolean> {
-    const count = await this.prisma.$executeRaw`
-      DELETE FROM "SplitRule" WHERE "userId" = ${userId}::uuid AND "id" = ${id}::uuid
-    `;
-    return count === 1;
+    const deleted = await splitApi(this.prisma).splitRule.deleteMany({ where: { userId, id } });
+    return deleted.count === 1;
   }
 
   public async listWalletBalances(userId: string): Promise<WalletBalanceRecord[]> {

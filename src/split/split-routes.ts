@@ -12,7 +12,10 @@ const sendError = (reply: FastifyReply, request: FastifyRequest, error: unknown)
   if (message === 'Collection account not found') {
     return reply.code(404).send({ error: { code: 'NOT_FOUND', message, requestId: request.id } });
   }
-  return reply.code(400).send({ error: { code: 'INVALID_EVENT', message: 'Payment event could not be processed', requestId: request.id } });
+  if (['Invalid pay-in event', 'Webhook event is invalid', 'Pay-in webhook data is invalid', 'Unsupported webhook event'].includes(message)) {
+    return reply.code(400).send({ error: { code: 'INVALID_EVENT', message: 'Payment event could not be processed', requestId: request.id } });
+  }
+  throw error;
 };
 
 export const registerSplitRoutes = (

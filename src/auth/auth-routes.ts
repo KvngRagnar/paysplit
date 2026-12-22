@@ -29,7 +29,7 @@ const sendError = (reply: FastifyReply, requestId: string, error: unknown): Fast
   if (error instanceof AuthError) {
     return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message, requestId } });
   }
-  return reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message: 'An internal error occurred', requestId } });
+  throw error;
 };
 
 const publicUser = (user: AuthUser): Omit<AuthUser, 'passwordHash'> => ({

@@ -11,6 +11,7 @@ const redactUrlCredentials = (value: string): string => value
 
 const bodyValues = (value: unknown): string[] => {
   if (typeof value === 'string') return value.length >= 4 ? [value] : [];
+  if (typeof value === 'number' && Number.isFinite(value)) return [String(value)];
   if (Array.isArray(value)) return value.flatMap(bodyValues);
   if (typeof value === 'object' && value !== null) return Object.values(value).flatMap(bodyValues);
   return [];

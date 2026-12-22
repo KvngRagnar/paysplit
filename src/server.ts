@@ -20,6 +20,8 @@ import { KycService } from './kyc/kyc-service.js';
 import { registerKycRoutes } from './kyc/kyc-routes.js';
 import { PrismaReportingRepository } from './reporting/prisma-reporting-repository.js';
 import { registerReportingRoutes } from './reporting/reporting-routes.js';
+import { PgBoss } from 'pg-boss';
+import { registerTransferRetryJob } from './split/transfer-retry-job.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -29,8 +31,6 @@ const start = async (): Promise<void> => {
   const paymentProvider = createPaymentProvider(config);
   const coreService = new CoreService(new PrismaCoreRepository(prisma), paymentProvider, new SandboxCollectionProvider());
   const splitRepository = new PrismaSplitRepository(prisma);
-  const splitService = new SplitOrchestrator(splitRepository, paymentProvider);
-  const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
   const mailer = createMailer(config);
   const resetDelivery = new MailerPasswordResetDelivery(
     mailer,
@@ -49,6 +49,13 @@ const start = async (): Promise<void> => {
       censor: '[REDACTED]',
     },
   });
+  const splitService = new SplitOrchestrator(splitRepository, paymentProvider, undefined, undefined, {
+    warn: (fields, message): void => { app.log.warn(fields, message); },
+  });
+  const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
+  const boss = new PgBoss(config.DATABASE_URL);
+  await boss.start();
+  await registerTransferRetryJob(boss, splitService);
   const kycService = new KycService(
     new PrismaKycRepository(prisma),
     new PremblyKycProvider(config.PREMBLY_API_KEY),
@@ -56,10 +63,13 @@ const start = async (): Promise<void> => {
   );
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
-  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);
+  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV);
   registerKycRoutes(app, kycService, authService);
   registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
-  app.addHook('onClose', async () => prisma.$disconnect());
+  app.addHook('onClose', async () => {
+    await boss.stop();
+    await prisma.$disconnect();
+  });
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });
     app.log.info({ port: config.PORT }, 'PaySplit API listening');

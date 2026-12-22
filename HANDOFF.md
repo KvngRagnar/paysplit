@@ -4,6 +4,36 @@
 
 PaySplit is a backend-only API for a three-day assessment. It receives salary pay-ins, applies a user's priority split rules, moves savings internally, and pays beneficiaries. The stack is strict TypeScript, Fastify, PostgreSQL on Neon, Prisma 6, pg-boss, Zod, argon2id, jose JWT, Nodemailer, Vitest, and ESLint. Paystack is test-mode only; Prembly is used for sandbox KYC; collection accounts use a clearly labeled sandbox provider behind the `PaymentProvider` abstraction because Paystack DVAs are unavailable for this business.
 
+## Status
+
+### Done and proven live
+
+These are operator-reported live results; this handoff update did not access the database or re-run them:
+
+- Sandbox payout settlement was exercised through the shared webhook path. Success posted settlement ledger entries; failure posted the ledger reversal.
+- Transaction history and statements are working against the live deployment/database.
+- Demo wallet balances were reported as `25,000,000` kobo available and `20,000,000` kobo savings for `demo3`.
+- Migration `20261222000400_notifications` is reported as applied by the operator.
+
+### Built, not yet proven live
+
+- `POST /pay-cycles/trigger` with `Idempotency-Key`, using the current-cycle claim and available wallet balance.
+- Daily pg-boss pay-cycle scheduling and startup catch-up for passed cycle days.
+- `GET /notifications`, `POST /notifications/:id/read`, notification creation, and email delivery for split completion, transfer failure, and KYC results. These paths are unit-tested; live delivery is unverified.
+
+### Remaining (priority order)
+
+1. Live-test the pay-cycle trigger and notifications/emails.
+2. Complete a security review.
+3. Deploy to Render: configure `postinstall` to run `prisma generate`, deploy migrations with `prisma migrate deploy`, and configure env variable names only in documentation (never values).
+4. Add the OpenAPI/Swagger specification.
+5. Add a Postman collection with placeholders only.
+6. Write the README.
+7. Write the assessment tool-choice writeup.
+8. Run/finalize the demo script against the deployed sandbox setup.
+
+Latest implementation commit before this handoff refresh: `e3bf527af80c769e98fd5877886553238ef89f7e`.
+
 ## Rules
 
 - Never read, print, log, or commit secrets or env files. The human loads their own `~/.paysplit.env`; agents must not open it or dump the process environment.
@@ -39,10 +69,15 @@ PaySplit is a backend-only API for a three-day assessment. It receives salary pa
 - `src/kyc/prembly-kyc-provider.ts` — Prembly sandbox fetch integration.
 - `src/kyc/prisma-kyc-repository.ts` — Prisma KYC and audit persistence.
 - `src/mail/mailer.ts` — mailer interface, console mailer, and optional SMTP mailer.
+- `src/notifications/notification-repository.ts` — notification persistence and delivery contracts.
+- `src/notifications/prisma-notification-repository.ts` — user-scoped notification persistence.
+- `src/notifications/notification-service.ts` — notification creation and best-effort email delivery with safe failure logs.
+- `src/notifications/notification-routes.ts` — authenticated notification list and mark-read routes.
 - `src/plugins/paystack-raw-body.ts` — preserves raw Paystack webhook bytes and parses JSON safely.
 - `src/providers/payment-provider.ts` — payment-provider types and Paystack API error.
 - `src/providers/paystack-provider.ts` — Paystack test-mode resolve, recipient, transfer, verify, and signature calls; sandbox collection fallback selection.
 - `src/providers/sandbox-collection-provider.ts` — deterministic labeled sandbox collection accounts.
+- `src/providers/sandbox-payout-provider.ts` — deterministic, idempotent, clearly labeled sandbox recipients and transfers.
 - `src/reporting/reporting-repository.ts` — transfer, pay-cycle, transaction, receipt, and statement contracts.
 - `src/reporting/prisma-reporting-repository.ts` — user-scoped ledger-derived reporting queries and formatting.
 - `src/reporting/reporting-routes.ts` — authenticated reporting endpoints and query validation.
@@ -60,6 +95,7 @@ PaySplit is a backend-only API for a three-day assessment. It receives salary pa
 4. `20261222000100_core` — beneficiaries, cycle settings, collection account, and split-rule destinations.
 5. `20261222000200_split_runs` — cycles/runs, allocations, transfers, and webhook dedupe events.
 6. `20261222000300_kyc` — KYC case storage.
+7. `20261222000400_notifications` — user-scoped in-app notifications. The operator reports that this migration is applied live.
 
 Do not apply migrations as part of agent work unless explicitly asked.
 
@@ -88,6 +124,7 @@ Do not apply migrations as part of agent work unless explicitly asked.
 | GET | `/wallets` | Auth | Ledger-derived wallet balances |
 | GET | `/pay-cycle-settings` | Auth | Read cycle settings |
 | PUT | `/pay-cycle-settings` | Auth | Update cycle settings |
+| POST | `/pay-cycles/trigger` | Auth; `Idempotency-Key` required | Run the current cycle from available wallet balance; existing claim returns its run |
 | GET | `/collection-account` | Auth | Read own collection account |
 | POST | `/collection-account` | Auth | Provision sandbox collection account |
 | POST | `/kyc/nin` | Auth, KYC rate-limited | Submit NIN verification |
@@ -96,6 +133,7 @@ Do not apply migrations as part of agent work unless explicitly asked.
 | POST | `/webhooks/paystack` | Public, HMAC signature required | Pay-in and transfer events |
 | POST | `/sandbox/pay-in` | Auth; sandbox collection mode only | Inject signed sandbox pay-in; requires matching `Idempotency-Key` |
 | POST | `/admin/transfers/retry-pending` | Auth; sandbox mode and development/test only | Manually retry pending transfers |
+| POST | `/sandbox/transfers/:reference/settle` | Auth; `PAYOUT_MODE=sandbox` only | Inject a signed sandbox success/failure event through the Paystack webhook handler |
 | GET | `/transfers` | Auth | Cursor-paged transfer list, optional status |
 | GET | `/transfers/:id` | Auth | Own transfer details |
 | GET | `/pay-cycles` | Auth | Cursor-paged split-run list with allocations |
@@ -103,8 +141,10 @@ Do not apply migrations as part of agent work unless explicitly asked.
 | GET | `/transactions` | Auth | Cursor-paged wallet ledger history; optional date/type filters |
 | GET | `/transactions/:id/receipt` | Auth | Receipt for own allocation or transfer |
 | GET | `/statements?from=&to=` | Auth | Ledger-derived statement totals and entries |
+| GET | `/notifications` | Auth | List the user's notifications |
+| POST | `/notifications/:id/read` | Auth | Mark an owned notification read |
 
-There is no pay-cycle trigger route yet. The retry endpoint currently authenticates any user in eligible environments; the schema has no admin role.
+Pay-cycle settings GET/PUT already existed before the scheduler work. The retry endpoint currently authenticates any user in eligible environments; the schema has no admin role.
 
 ### Pay-in and transfer flow
 
@@ -115,6 +155,11 @@ There is no pay-cycle trigger route yet. The retry endpoint currently authentica
 5. A transfer row and stable Paystack reference are stored before provider calls. If needed, create a NUBAN transfer recipient, save its `recipient_code`, then initiate a `source: balance` transfer with the stored reference. Provider failures leave a pending row and log safe warning fields.
 6. `retryPendingTransfers()` selects pending transfers without provider codes, verifies each stored reference first, and only initiates again when Paystack returns not found. The pg-boss queue is created on startup and scheduled every minute. Failed retry runs log safely and the next schedule tick runs.
 7. Transfer webhooks transition status monotonically and post settlement/reversal ledger entries. A successful webhook marks the transfer `SUCCESS`.
+8. The sandbox payout provider accepts transfers idempotently by stable reference. The authenticated settle route signs a `transfer.success` or `transfer.failed` event and feeds it into the same webhook handler; failure reverses the allocation ledger movement.
+9. A manual cycle trigger and scheduler both read the available wallet and call the same split path. The database claim `(userId, YYYY-MM)` prevents a second run. Startup catch-up selects enabled settings whose day has passed this month and whose cycle remains unclaimed.
+10. Statement overall credits/debits omit internal available-to-savings movements. The wallet breakdown retains internal credit/debit amounts so each wallet's closing balance remains traceable.
+
+Notifications are persisted in `Notification` and emails use the configured `Mailer`. Email failures log only notification type and error name; they do not block the operation. Live notification/email delivery has not yet been confirmed.
 
 ## Verification state
 
@@ -125,13 +170,15 @@ The human operator has reported these real-provider/database observations; they 
 - Paystack test-mode bank listing/account resolve/transfer endpoints are reachable.
 - Paystack dedicated virtual-account provisioning returns HTTP 403 (`Dedicated NUBAN is not available for your business`). Collection accounts therefore use the labeled sandbox provider.
 - Paystack `POST /transferrecipient` returns HTTP 400 `Cannot resolve account` for bank code `001` and account `0000000000`; this demo beneficiary pair is not payout-ready. Such transfers remain `PENDING` and the retry job warns once per tick.
+- Paystack test transfers are still blocked for the reported recipient pairs (bank `001` / `0000000000` and bank `057`). Sandbox payout settlement is proven live and should be used for end-to-end payout demos until Paystack account activation and accepted recipient details are available.
 - Five live integration issues were observed and fixed: stale Prisma client requiring `prisma generate`, raw SQL identifier quoting, calling void-returning `pg_advisory_xact_lock` through `$queryRaw`, inserting a `SplitRule` without `updatedAt`, and pg-boss requiring `createQueue` before worker/schedule registration.
 - Runtime KYC raw SQL previously failed with PostgreSQL `42601` due to malformed/unquoted SQL; KYC repository was moved to Prisma client operations.
 
-### Unit-tested only / not live-proven here
+### Built but not live-proven
 
 - Most route and service behavior uses in-memory repositories and fake providers. Current unit coverage exercises split arithmetic/property tests, auth/KYC behavior, webhook dedupe/transitions, retry logic, reporting pagination/ownership/receipts/statements, and scheduler behavior.
 - Paystack provider tests mock `fetch`; the recipient failure case for bank `001` / account `0000000000` is the separate user-reported live test.
+- Pay-cycle trigger, daily job, startup catch-up, notification routes, notification creation, and email behavior are built and unit-tested, but still need live testing.
 - New reporting Prisma queries, transfer retry SQL, actual provider-recipient acceptance, ledger posting against the deployed schema, and end-to-end KYC/split payout are not covered by in-memory tests.
 - `npm run check:ledger` exists but was not run by agents because it needs a database. Run live integration checks only when the human chooses and supplies their own environment.
 
@@ -142,19 +189,9 @@ The human operator has reported these real-provider/database observations; they 
 - The Prisma CLI has four high-severity audit advisories, reported as build-time only. They have not been investigated in this repository work. Do not run an automatic major audit fix without reviewing its effects.
 - Dedicated virtual accounts are unavailable for this business in Paystack test mode; the sandbox collection account is clearly labeled and cannot receive real money.
 
-## Remaining work (priority order)
+## Latest implementation state
 
-1. Fix demo transfers: use a provider-accepted test recipient/account pair, or add a clearly labeled sandbox payout provider behind `PaymentProvider`.
-2. Perform a real Paystack signed webhook test using the public deployment URL.
-3. Add configured pay-cycle scheduling and `POST /pay-cycles/trigger`; preserve the one-run-per-user/month idempotency rule.
-4. Finish split-complete/transfer-failed/verification notifications and transactional emails, plus notification list/mark-read routes if still in scope.
-5. Review auth, KYC, ledger, webhook, retry, and sensitive-data logging security.
-6. Deploy to free Render. Ensure `postinstall` runs `prisma generate`, deployment runs `prisma migrate deploy`, and configure secret variable names in Render without committing values. Do not apply migrations from an agent unless requested.
-7. Add OpenAPI/Swagger definitions for every route.
-8. Add a Postman collection using placeholders only.
-9. Write the project README.
-10. Write the assessment tool-choice writeup.
-11. Revisit `scripts/demo-flow.sh` after a valid Paystack sandbox beneficiary pair is available.
+The prioritized remaining tasks are listed in the Status section above. Sandbox payouts, pay-cycle triggers/scheduling, notifications, and statement wallet breakdowns are now implemented. Live confirmation is still outstanding for the trigger/scheduler and notification/email paths.
 
 ## Running locally
 

@@ -10,6 +10,7 @@ const uid = '11111111-1111-4111-8111-111111111111';
 const benefId = '22222222-2222-4222-8222-222222222222';
 const fakeDate = new Date('2026-12-22T00:00:00.000Z');
 const acct = '9876543210';
+const NAIRA = 100;
 
 class MemorySplitRepository implements SplitRepository {
   owner = { userId: uid, kycTier: 2 };
@@ -22,11 +23,12 @@ class MemorySplitRepository implements SplitRepository {
   transfers: TransferRecord[] = [];
   reversed: string[] = [];
   webhookKeys = new Set<string>();
+  availableBalanceKobo = 0;
   serial = 0;
   private id(): string { this.serial += 1; return `33333333-3333-4333-8333-${String(this.serial).padStart(12, '0')}`; }
   async findCollectionOwner(accountNumber: string): Promise<{ userId: string; kycTier: number } | null> { return accountNumber === this.accountNumber ? this.owner : null; }
   async findCollectionAccountNumber(userId: string): Promise<string | null> { return userId === uid ? this.accountNumber : null; }
-  async postPayIn(userId: string, reference: string, amount: number): Promise<boolean> { void userId; void amount; if (this.credited.has(reference)) return false; this.credited.add(reference); return true; }
+  async postPayIn(userId: string, reference: string, amount: number): Promise<boolean> { void userId; if (this.credited.has(reference)) return false; this.credited.add(reference); this.availableBalanceKobo += amount; return true; }
   async claimCycleAndCreateRun(userId: string, cycleKey: string, reference: string, amountKobo: number, status: string): Promise<SplitRunRecord | null> {
     const cycle = `${userId}:${cycleKey}`; if (this.cycles.has(cycle)) return null; this.cycles.add(cycle);
     const run = { id: this.id(), userId, cycleKey, status, amountKobo }; this.runs.push(run); void reference; return run;
@@ -37,6 +39,7 @@ class MemorySplitRepository implements SplitRepository {
   }
   async saveRecipient(): Promise<void> {}
   async postAllocation(_runId: string, id: string, destinationType: 'BENEFICIARY' | 'SAVINGS', beneficiaryId: string | null, amountKobo: number, status: string, skipReason: string | null): Promise<void> {
+    this.availableBalanceKobo -= amountKobo;
     this.allocations.push({ id, destinationType, beneficiaryId, amountKobo, status, skipReason });
   }
   async createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord> {
@@ -88,18 +91,22 @@ const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), 
 };
 
 describe('split orchestration', () => {
-  it('runs the 600,000 kobo split and leaves the exact remainder', async () => {
+  it('runs the 600,000 naira split in kobo and leaves the exact remainder', async () => {
     const { repository, provider, split } = setup();
     repository.rules = [
       { id: 'percentage', priority: 1, kind: 'PERCENTAGE', amount: 1000, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
-      { id: 'fixed-a', priority: 1, kind: 'FIXED', amount: 100_000, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
-      { id: 'fixed-b', priority: 2, kind: 'FIXED', amount: 50_000, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
-      { id: 'savings', priority: 3, kind: 'FIXED', amount: 200_000, destinationType: 'SAVINGS', beneficiaryId: null },
+      { id: 'mother', priority: 1, kind: 'FIXED', amount: 100_000 * NAIRA, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
+      { id: 'brother', priority: 2, kind: 'FIXED', amount: 50_000 * NAIRA, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
+      { id: 'savings', priority: 3, kind: 'FIXED', amount: 200_000 * NAIRA, destinationType: 'SAVINGS', beneficiaryId: null },
     ];
-    const result = await split.handlePayIn({ reference: 'payin-600', accountNumber: acct, amountKobo: 600_000 });
+    const result = await split.handlePayIn({ reference: 'payin-600', accountNumber: acct, amountKobo: 600_000 * NAIRA });
     expect(result.split).toBe(true);
-    expect(repository.allocations.reduce((sum, allocation) => sum + allocation.amountKobo, 0)).toBe(410_000);
-    expect(provider.initiated.reduce((sum, transfer) => sum + transfer.amountKobo, 0)).toBe(210_000);
+    const allocatedKobo = repository.allocations.reduce((sum, allocation) => sum + allocation.amountKobo, 0);
+    expect(allocatedKobo).toBe(41_000_000);
+    expect(repository.allocations.find((allocation) => allocation.destinationType === 'SAVINGS')?.amountKobo).toBe(20_000_000);
+    expect(provider.initiated.reduce((sum, transfer) => sum + transfer.amountKobo, 0)).toBe(21_000_000);
+    expect(600_000 * NAIRA - allocatedKobo).toBe(19_000_000);
+    expect(repository.availableBalanceKobo).toBe(19_000_000);
     expect(repository.allocations).toHaveLength(4);
     expect(repository.runs[0]?.status).toBe('PROCESSING');
   });

@@ -2,23 +2,25 @@ import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
 import { calculateSplit, type SplitRule } from '../src/domain/split-engine.js';
 
+const NAIRA = 100;
+
 describe('calculateSplit', () => {
   it('allocates the requested example using kobo and leaves the exact remainder', () => {
-    const result = calculateSplit(600_000, [
+    const result = calculateSplit(600_000 * NAIRA, [
       { id: 'pct-10', priority: 1, kind: 'percentage', amount: 1_000, destination: 'beneficiary-a' },
-      { id: 'fixed-100', priority: 1, kind: 'fixed', amount: 100_000, destination: 'beneficiary-b' },
-      { id: 'fixed-50', priority: 1, kind: 'fixed', amount: 50_000, destination: 'beneficiary-c' },
-      { id: 'savings', priority: 1, kind: 'fixed', amount: 200_000, destination: 'savings' },
+      { id: 'mother', priority: 1, kind: 'fixed', amount: 100_000 * NAIRA, destination: 'beneficiary-mother' },
+      { id: 'brother', priority: 1, kind: 'fixed', amount: 50_000 * NAIRA, destination: 'beneficiary-brother' },
+      { id: 'savings', priority: 1, kind: 'fixed', amount: 200_000 * NAIRA, destination: 'savings' },
     ]);
 
     expect(result.allocations.map(({ ruleId, allocatedKobo }) => [ruleId, allocatedKobo])).toEqual([
-      ['fixed-100', 100_000],
-      ['fixed-50', 50_000],
-      ['savings', 200_000],
-      ['pct-10', 60_000],
+      ['brother', 5_000_000],
+      ['mother', 10_000_000],
+      ['savings', 20_000_000],
+      ['pct-10', 6_000_000],
     ]);
-    expect(result.remainderKobo).toBe(190_000);
-    expect(result.allocations.reduce((sum, item) => sum + item.allocatedKobo, result.remainderKobo)).toBe(600_000);
+    expect(result.remainderKobo).toBe(19_000_000);
+    expect(result.allocations.reduce((sum, item) => sum + item.allocatedKobo, result.remainderKobo)).toBe(600_000 * NAIRA);
   });
 
   it('orders priority first, then fixed before percentage, then stable rule id', () => {

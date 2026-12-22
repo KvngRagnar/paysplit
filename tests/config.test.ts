@@ -11,6 +11,15 @@ describe('loadConfig', () => {
     expect(loadConfig({
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
+    }).PREMBLY_API_KEY).toBeUndefined();
+    expect(loadConfig({
+      DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
+      PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
+      PREMBLY_API_KEY: '<PREMBLY_API_KEY>',
+    }).PREMBLY_API_KEY).toBe('<PREMBLY_API_KEY>');
+    expect(loadConfig({
+      DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
+      PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
       COLLECTION_MODE: 'paystack_dva',
     }).COLLECTION_MODE).toBe('paystack_dva');
   });

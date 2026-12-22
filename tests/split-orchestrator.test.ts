@@ -93,6 +93,7 @@ const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), 
 describe('split orchestration', () => {
   it('runs the 600,000 naira split in kobo and leaves the exact remainder', async () => {
     const { repository, provider, split } = setup();
+    repository.owner.kycTier = 1;
     repository.rules = [
       { id: 'percentage', priority: 1, kind: 'PERCENTAGE', amount: 1000, destinationType: 'BENEFICIARY', beneficiaryId: benefId },
       { id: 'mother', priority: 1, kind: 'FIXED', amount: 100_000 * NAIRA, destinationType: 'BENEFICIARY', beneficiaryId: benefId },

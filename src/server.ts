@@ -29,7 +29,6 @@ const start = async (): Promise<void> => {
   const splitRepository = new PrismaSplitRepository(prisma);
   const splitService = new SplitOrchestrator(splitRepository, paymentProvider);
   const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
-  const kycService = new KycService(new PrismaKycRepository(prisma), new PremblyKycProvider(config.PREMBLY_API_KEY));
   const mailer = createMailer(config);
   const resetDelivery = new MailerPasswordResetDelivery(
     mailer,
@@ -48,6 +47,11 @@ const start = async (): Promise<void> => {
       censor: '[REDACTED]',
     },
   });
+  const kycService = new KycService(
+    new PrismaKycRepository(prisma),
+    new PremblyKycProvider(config.PREMBLY_API_KEY),
+    { warn: (fields, message): void => { app.log.warn(fields, message); } },
+  );
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
   registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);

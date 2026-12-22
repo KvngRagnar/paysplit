@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AuditLogInput } from '../auth/auth-repository.js';
-import type { KycProvider } from './kyc-provider.js';
+import { KycProviderError, type KycFaceStep, type KycProvider } from './kyc-provider.js';
 import type { KycRepository, KycStatusRecord } from './kyc-repository.js';
 
 export class KycServiceError extends Error {
@@ -11,9 +11,24 @@ export class KycServiceError extends Error {
 }
 
 export type KycRequestContext = { requestId: string; ip: string };
+export type KycFaceWarning = {
+  step: KycFaceStep;
+  httpStatus: number | null;
+  responseCode: string | number | null;
+  errorCode: string | number | null;
+  liveness_checked: boolean | null;
+  is_match: boolean | null;
+};
+export interface KycLogger {
+  warn(fields: KycFaceWarning, message: string): void;
+}
 
 export class KycService {
-  public constructor(private readonly repository: KycRepository, private readonly provider: KycProvider) {}
+  public constructor(
+    private readonly repository: KycRepository,
+    private readonly provider: KycProvider,
+    private readonly logger: KycLogger = { warn: () => undefined },
+  ) {}
 
   public async submitNin(userId: string, nin: string, context: KycRequestContext): Promise<KycStatusRecord> {
     const ninHash = createHash('sha256').update(nin).digest('hex');
@@ -37,12 +52,24 @@ export class KycService {
     let providerFailure = false;
     try {
       await this.provider.enrolFace({ subjectId: userId, imageBase64 });
-      const result = await this.provider.verifyFace({ subjectId: userId, imageBase64 });
-      if (!result.livenessChecked) status = 'LIVENESS_FAILED';
-      else if (!result.isMatch) status = 'MISMATCH';
-      else status = 'PASSED';
-    } catch {
+    } catch (error) {
       providerFailure = true;
+      this.logFaceFailure('enrol', error);
+    }
+    if (!providerFailure) {
+      try {
+        const result = await this.provider.verifyFace({ subjectId: userId, imageBase64 });
+        if (!result.livenessChecked) {
+          status = 'LIVENESS_FAILED';
+          this.logFaceFailure('verify', undefined, result, 'LIVENESS_FAILED');
+        } else if (!result.isMatch) {
+          status = 'MISMATCH';
+          this.logFaceFailure('verify', undefined, result, 'FACE_MISMATCH');
+        } else status = 'PASSED';
+      } catch (error) {
+        providerFailure = true;
+        this.logFaceFailure('verify', error);
+      }
     }
     const audit = this.audit(userId, 'KYC_FACE_VERIFICATION', status, context);
     const record = await this.repository.saveFaceResult(userId, status, audit);
@@ -66,5 +93,22 @@ export class KycService {
       metadata: { status },
       createdAt: new Date(),
     };
+  }
+
+  private logFaceFailure(
+    step: KycFaceStep,
+    error?: unknown,
+    result?: { httpStatus?: number | null; responseCode?: string | number | null; errorCode?: string | number | null; livenessChecked?: boolean; isMatch?: boolean },
+    fallbackErrorCode = 'PROVIDER_ERROR',
+  ): void {
+    const details = error instanceof KycProviderError ? error.details : undefined;
+    this.logger.warn({
+      step: details?.step ?? step,
+      httpStatus: details?.httpStatus ?? result?.httpStatus ?? null,
+      responseCode: details?.responseCode ?? result?.responseCode ?? null,
+      errorCode: details?.errorCode ?? result?.errorCode ?? fallbackErrorCode,
+      liveness_checked: details?.livenessChecked ?? result?.livenessChecked ?? null,
+      is_match: details?.isMatch ?? result?.isMatch ?? null,
+    }, 'Prembly face step failed');
   }
 }

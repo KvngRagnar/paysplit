@@ -56,6 +56,7 @@ model User {
   beneficiaries       Beneficiary[]
   payCycleSetting     PayCycleSetting?
   collectionAccount   CollectionAccount?
+  splitRuns           SplitRun[]
 }
 
 model Wallet {
@@ -142,6 +143,61 @@ model PayCycle {
   @@unique([userId, cycleKey])
 }
 
+model SplitRun {
+  id             String           @id @default(uuid()) @db.Uuid
+  userId         String           @db.Uuid
+  cycleKey       String           @db.VarChar(7)
+  payInReference String           @unique
+  amountKobo     BigInt
+  status         String
+  rulesSnapshot  Json             @db.JsonB
+  createdAt      DateTime         @default(now())
+  completedAt    DateTime?
+  user           User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  allocations    SplitAllocation[]
+
+  @@index([userId, cycleKey])
+}
+
+model SplitAllocation {
+  id              String               @id @default(uuid()) @db.Uuid
+  splitRunId      String               @db.Uuid
+  destinationType SplitDestinationType
+  beneficiaryId   String?              @db.Uuid
+  amountKobo      BigInt
+  status          String
+  skipReason      String?
+  splitRun        SplitRun             @relation(fields: [splitRunId], references: [id], onDelete: Restrict)
+  beneficiary     Beneficiary?         @relation(fields: [beneficiaryId], references: [id], onDelete: Restrict)
+  transfer        Transfer?
+
+  @@index([splitRunId])
+}
+
+model Transfer {
+  id                   String          @id @default(uuid()) @db.Uuid
+  allocationId         String          @unique @db.Uuid
+  beneficiaryId        String          @db.Uuid
+  amountKobo           BigInt
+  reference            String          @unique
+  status               String          @default("PENDING")
+  providerTransferCode String?
+  failureReason        String?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
+  allocation           SplitAllocation @relation(fields: [allocationId], references: [id], onDelete: Restrict)
+  beneficiary          Beneficiary     @relation(fields: [beneficiaryId], references: [id], onDelete: Restrict)
+}
+
+model WebhookEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  provider    String
+  eventKey    String    @unique
+  eventType   String
+  processedAt DateTime?
+  createdAt   DateTime  @default(now())
+}
+
 model RefreshToken {
   id             String    @id @default(uuid()) @db.Uuid
   userId         String    @db.Uuid
@@ -199,6 +255,8 @@ model Beneficiary {
   deletedAt            DateTime?
   user                 User         @relation(fields: [userId], references: [id], onDelete: Restrict)
   splitRules           SplitRule[]
+  allocations          SplitAllocation[]
+  transfers            Transfer[]
 
   @@index([userId, deletedAt])
 }

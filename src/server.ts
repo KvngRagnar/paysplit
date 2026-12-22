@@ -22,6 +22,9 @@ import { PrismaReportingRepository } from './reporting/prisma-reporting-reposito
 import { registerReportingRoutes } from './reporting/reporting-routes.js';
 import { PgBoss } from 'pg-boss';
 import { schedulerErrorFields, startTransferRetryScheduler } from './split/transfer-retry-job.js';
+import { PrismaNotificationRepository } from './notifications/prisma-notification-repository.js';
+import { NotificationService } from './notifications/notification-service.js';
+import { registerNotificationRoutes } from './notifications/notification-routes.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -51,7 +54,9 @@ const start = async (): Promise<void> => {
   });
   const splitService = new SplitOrchestrator(splitRepository, paymentProvider, undefined, undefined, {
     warn: (fields, message): void => { app.log.warn(fields, message); },
-  });
+  }, new NotificationService(new PrismaNotificationRepository(prisma), mailer, {
+    warn: (fields, message): void => { app.log.warn(fields, message); },
+  }));
   const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
   let boss: PgBoss | undefined;
   let schedulerStarted = false;
@@ -67,12 +72,18 @@ const start = async (): Promise<void> => {
     new PrismaKycRepository(prisma),
     new PremblyKycProvider(config.PREMBLY_API_KEY),
     { warn: (fields, message): void => { app.log.warn(fields, message); } },
+    new NotificationService(new PrismaNotificationRepository(prisma), mailer, {
+      warn: (fields, message): void => { app.log.warn(fields, message); },
+    }),
   );
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
   registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV, config.PAYOUT_MODE);
   registerKycRoutes(app, kycService, authService);
   registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
+  registerNotificationRoutes(app, new NotificationService(new PrismaNotificationRepository(prisma), mailer, {
+    warn: (fields, message): void => { app.log.warn(fields, message); },
+  }), authService);
   app.addHook('onClose', async () => {
     if (schedulerStarted && boss !== undefined) await boss.stop();
     await prisma.$disconnect();
@@ -80,6 +91,9 @@ const start = async (): Promise<void> => {
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });
     app.log.info({ port: config.PORT }, 'PaySplit API listening');
+    void splitService.runScheduledCycles(new Date().getUTCDate(), true).catch((error: unknown) => {
+      app.log.error(schedulerErrorFields(error), 'Pay-cycle startup catch-up failed');
+    });
   } catch (error) {
     app.log.error(error);
     process.exitCode = 1;

@@ -59,9 +59,9 @@ class FakeKycProvider implements KycProvider {
 const userFor = (id: string): AuthUser => ({ id, email: `${id}@example.test`, passwordHash: '', emailVerifiedAt: null, status: 'ACTIVE', kycTier: 0 });
 const apps: FastifyInstance[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); vi.restoreAllMocks(); });
-const setup = (repository = new MemoryKycRepository(), provider = new FakeKycProvider()): { app: FastifyInstance; repository: MemoryKycRepository; provider: FakeKycProvider } => {
+const setup = (repository = new MemoryKycRepository(), provider = new FakeKycProvider(), notifier?: { notify(userId: string, type: 'KYC_RESULT', title: string, body: string): Promise<unknown> }): { app: FastifyInstance; repository: MemoryKycRepository; provider: FakeKycProvider } => {
   const app = buildApp(); apps.push(app);
-  registerKycRoutes(app, new KycService(repository, provider), { authenticate: async (header) => {
+  registerKycRoutes(app, new KycService(repository, provider, undefined, notifier), { authenticate: async (header) => {
     if (header === 'Bearer user-a') return userFor(userA);
     if (header === 'Bearer user-b') return userFor(userB);
     throw new AuthError(401, 'UNAUTHORIZED', 'Authentication is required');
@@ -72,6 +72,13 @@ const inject = async (app: FastifyInstance, method: string, url: string, payload
   await app.inject({ method, url, ...(payload === undefined ? {} : { payload: JSON.stringify(payload) }), headers: { authorization: `Bearer ${token}`, ...(payload === undefined ? {} : { 'content-type': 'application/json' }) } });
 
 describe('KYC routes', () => {
+  it('creates a KYC result notification after saving the verification result', async () => {
+    const notify = vi.fn(async () => undefined);
+    const { app } = setup(undefined, undefined, { notify });
+    const response = await inject(app, 'POST', '/kyc/nin', { nin });
+    expect(response.statusCode).toBe(200);
+    expect(notify).toHaveBeenCalledWith(userA, 'KYC_RESULT', 'Verification result', 'Your identity verification status is PASSED.');
+  });
   it('passes both checks, stores only a NIN hash and last four digits, and raises tier 1', async () => {
     const { app, repository, provider } = setup();
     expect((await inject(app, 'POST', '/kyc/nin', { nin })).statusCode).toBe(200);

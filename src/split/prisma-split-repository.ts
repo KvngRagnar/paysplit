@@ -33,6 +33,46 @@ export class PrismaSplitRepository implements SplitRepository {
     return rows[0]?.accountNumber ?? null;
   }
 
+  public async findUserKycTier(userId: string): Promise<number | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ kycTier: number }>>`SELECT "kycTier" FROM "User" WHERE "id" = ${userId}::uuid LIMIT 1`;
+    return rows[0]?.kycTier ?? null;
+  }
+
+  public async getAvailableBalanceKobo(userId: string): Promise<number> {
+    const rows = await this.prisma.$queryRaw<Array<{ balance: bigint }>>`
+      SELECT COALESCE(SUM("entry"."creditKobo" - "entry"."debitKobo"), 0)::bigint AS "balance"
+      FROM "LedgerEntry" AS "entry"
+      JOIN "LedgerAccount" AS "account" ON "account"."id" = "entry"."accountId"
+      JOIN "Wallet" AS "wallet" ON "wallet"."id" = "account"."walletId"
+      WHERE "account"."userId" = ${userId}::uuid AND "wallet"."type" = 'AVAILABLE'
+    `;
+    return safeKoboNumber(rows[0]?.balance ?? 0n);
+  }
+
+  public async getCycleRun(userId: string, cycleKey: string): Promise<SplitRunRecord | null> {
+    const rows = await this.prisma.$queryRaw<SplitRunDbRow[]>`
+      SELECT "id", "userId", "cycleKey", "status", "amountKobo" FROM "SplitRun"
+      WHERE "userId" = ${userId}::uuid AND "cycleKey" = ${cycleKey} LIMIT 1
+    `;
+    const run = rows[0];
+    return run === undefined ? null : { ...run, amountKobo: safeKoboNumber(run.amountKobo) };
+  }
+
+  public async listScheduledUserIds(cycleKey: string, dayOfMonth: number, catchUp: boolean): Promise<string[]> {
+    const rows = catchUp
+      ? await this.prisma.$queryRaw<Array<{ userId: string }>>`
+        SELECT "setting"."userId" FROM "PayCycleSetting" AS "setting"
+        WHERE "setting"."enabled" = TRUE AND "setting"."dayOfMonth" <= ${dayOfMonth}
+          AND NOT EXISTS (SELECT 1 FROM "PayCycle" AS "cycle" WHERE "cycle"."userId" = "setting"."userId" AND "cycle"."cycleKey" = ${cycleKey})
+      `
+      : await this.prisma.$queryRaw<Array<{ userId: string }>>`
+        SELECT "setting"."userId" FROM "PayCycleSetting" AS "setting"
+        WHERE "setting"."enabled" = TRUE AND "setting"."dayOfMonth" = ${dayOfMonth}
+          AND NOT EXISTS (SELECT 1 FROM "PayCycle" AS "cycle" WHERE "cycle"."userId" = "setting"."userId" AND "cycle"."cycleKey" = ${cycleKey})
+      `;
+    return rows.map((row) => row.userId);
+  }
+
   public async postPayIn(userId: string, reference: string, amountKobo: number): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const id = randomUUID();
@@ -148,18 +188,18 @@ export class PrismaSplitRepository implements SplitRepository {
     `;
   }
 
-  public async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {
+  public async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null; userId?: string | null }> {
     return this.prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<Array<TransferDbRow & { allocationId: string; priorStatus: string }>>`
         SELECT "transfer".*, "transfer"."status" AS "priorStatus", "transfer"."allocationId"
         FROM "Transfer" AS "transfer" WHERE "transfer"."reference" = ${reference} FOR UPDATE
       `;
-      const rawTransfer = rows[0]; if (rawTransfer === undefined) return { duplicate: false, transfer: null };
+      const rawTransfer = rows[0]; if (rawTransfer === undefined) return { duplicate: false, transfer: null, userId: null };
       const transfer = transferRecord(rawTransfer);
       const allocationId = rawTransfer.allocationId;
       const next = event === 'transfer.success' ? 'SUCCESS' : event === 'transfer.failed' ? 'FAILED' : 'REVERSED';
       const valid = transfer.status === 'PENDING' && (next === 'SUCCESS' || next === 'FAILED') || transfer.status === 'SUCCESS' && next === 'REVERSED';
-      if (!valid) return { duplicate: true, transfer };
+      if (!valid) return { duplicate: true, transfer, userId: null };
       const runRows = await tx.$queryRaw<Array<{ userId: string }>>`
         SELECT "run"."userId" FROM "SplitAllocation" AS "allocation" JOIN "SplitRun" AS "run" ON "run"."id" = "allocation"."splitRunId"
         WHERE "allocation"."id" = ${allocationId}::uuid LIMIT 1
@@ -184,7 +224,7 @@ export class PrismaSplitRepository implements SplitRepository {
         RETURNING "id", "reference", "status", "beneficiaryId", "amountKobo", "providerTransferCode"
       `;
       const updatedTransfer = updated[0];
-      return { duplicate: false, transfer: updatedTransfer === undefined ? null : transferRecord(updatedTransfer) };
+      return { duplicate: false, transfer: updatedTransfer === undefined ? null : transferRecord(updatedTransfer), userId };
     });
   }
 

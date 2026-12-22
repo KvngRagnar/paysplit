@@ -5,6 +5,7 @@ import { createAuthenticatePreHandler } from '../auth/auth-routes.js';
 import { PaystackWebhookService, SplitOrchestrator, type WebhookPayload } from './split-orchestrator.js';
 
 const sandboxPayInSchema = z.object({ amountKobo: z.number().int().positive().safe(), reference: z.string().min(1).max(100) }).strict();
+const triggerCycleSchema = z.object({}).strict();
 const sandboxTransferParamsSchema = z.object({ reference: z.string().regex(/^[a-z0-9_-]{16,50}$/) });
 const sandboxTransferSettleSchema = z.object({ outcome: z.enum(['success', 'failed']), reason: z.string().trim().min(1).max(250).optional() }).strict();
 const webhookSchema = z.object({ event: z.string().min(1), data: z.record(z.string(), z.unknown()) }).passthrough();
@@ -69,6 +70,24 @@ export const registerSplitRoutes = (
       });
       const result = await webhook.handle(signed.rawBody, signed.signature, JSON.parse(signed.rawBody.toString('utf8')) as WebhookPayload);
       return reply.code(202).send({ sandboxOnly: 'SANDBOX ONLY', received: true, duplicate: result.duplicate });
+    } catch (error) {
+      return sendError(reply, request, error);
+    }
+  });
+
+  app.post('/pay-cycles/trigger', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
+    const userId = request.user?.id;
+    if (userId === undefined) return reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Authentication is required', requestId: request.id } });
+    if (!triggerCycleSchema.safeParse(request.body ?? {}).success) {
+      return reply.code(400).send({ error: { code: 'INVALID_BODY', message: 'Request body is invalid', requestId: request.id } });
+    }
+    const idempotencyKey = request.headers['idempotency-key'];
+    if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length === 0 || idempotencyKey.length > 200) {
+      return reply.code(400).send({ error: { code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key is required', requestId: request.id } });
+    }
+    try {
+      const result = await split.triggerCycle(userId, idempotencyKey);
+      return reply.code(result.created ? 201 : 200).send({ payCycle: result.run, created: result.created });
     } catch (error) {
       return sendError(reply, request, error);
     }

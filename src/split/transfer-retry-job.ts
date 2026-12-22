@@ -2,6 +2,7 @@ import type { PgBoss } from 'pg-boss';
 import type { SplitOrchestrator } from './split-orchestrator.js';
 
 export const TRANSFER_RETRY_JOB = 'retry-pending-transfers';
+export const PAY_CYCLE_JOB = 'scheduled-pay-cycles';
 
 export type SchedulerErrorFields = { errorName: string; errorMessage: string };
 export interface SchedulerLogger { error(fields: SchedulerErrorFields, message: string): void; }
@@ -26,6 +27,7 @@ export const startTransferRetryScheduler = async (
   try {
     await boss.start();
     await boss.createQueue(TRANSFER_RETRY_JOB);
+    await boss.createQueue(PAY_CYCLE_JOB);
     await boss.work(TRANSFER_RETRY_JOB, async () => {
       try {
         await split.retryPendingTransfers();
@@ -34,6 +36,14 @@ export const startTransferRetryScheduler = async (
       }
     });
     await boss.schedule(TRANSFER_RETRY_JOB, '* * * * *');
+    await boss.work(PAY_CYCLE_JOB, async () => {
+      try {
+        await split.runScheduledCycles(new Date().getUTCDate(), false);
+      } catch (error) {
+        logError(error);
+      }
+    });
+    await boss.schedule(PAY_CYCLE_JOB, '0 0 * * *');
     return true;
   } catch (error) {
     logError(error);

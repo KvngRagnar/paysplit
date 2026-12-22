@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { AuthError } from '../src/auth/auth-service.js';
 import type { AuthUser } from '../src/auth/auth-repository.js';
@@ -26,6 +26,7 @@ class MemorySplitRepository implements SplitRepository {
   settled: string[] = [];
   webhookKeys = new Set<string>();
   availableBalanceKobo = 0;
+  scheduledUserIds: string[] = [];
   recipientCode: string | null = 'RCP_1';
   serial = 0;
   private id(): string { this.serial += 1; return `33333333-3333-4333-8333-${String(this.serial).padStart(12, '0')}`; }
@@ -59,19 +60,27 @@ class MemorySplitRepository implements SplitRepository {
     const transfer = this.transfers.find((item) => item.id === transferId);
     if (transfer !== undefined && transfer.providerTransferCode === null) transfer.providerTransferCode = providerTransferCode;
   }
-  async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {
-    const row = this.transfers.find((item) => item.reference === reference); if (row === undefined) return { duplicate: false, transfer: null };
+  async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null; userId?: string | null }> {
+    const row = this.transfers.find((item) => item.reference === reference); if (row === undefined) return { duplicate: false, transfer: null, userId: null };
     const next = event === 'transfer.success' ? 'SUCCESS' : event === 'transfer.failed' ? 'FAILED' : 'REVERSED';
-    if (row.status !== 'PENDING' && !(row.status === 'SUCCESS' && next === 'REVERSED')) return { duplicate: true, transfer: row };
+    if (row.status !== 'PENDING' && !(row.status === 'SUCCESS' && next === 'REVERSED')) return { duplicate: true, transfer: row, userId: null };
     row.status = next; row.providerTransferCode = transferCode ?? row.providerTransferCode;
     if (next === 'FAILED' || next === 'REVERSED') this.reversed.push(reference);
     if (next === 'SUCCESS') this.settled.push(reference);
-    return { duplicate: false, transfer: row };
+    return { duplicate: false, transfer: row, userId: uid };
   }
   async markRunFinished(): Promise<void> {}
   async beginWebhook(_provider: string, eventKey: string): Promise<boolean> { if (this.webhookKeys.has(eventKey)) return false; this.webhookKeys.add(eventKey); return true; }
   async completeWebhook(): Promise<void> {}
   async releaseWebhook(eventKey: string): Promise<void> { this.webhookKeys.delete(eventKey); }
+  async findUserKycTier(userId: string): Promise<number | null> { return userId === uid ? this.owner.kycTier : null; }
+  async getAvailableBalanceKobo(userId: string): Promise<number> { return userId === uid ? this.availableBalanceKobo : 0; }
+  async getCycleRun(userId: string, cycleKey: string): Promise<SplitRunRecord | null> { return this.runs.find((run) => run.userId === userId && run.cycleKey === cycleKey) ?? null; }
+  async listScheduledUserIds(cycleKey: string, dayOfMonth: number, catchUp: boolean): Promise<string[]> {
+    void dayOfMonth;
+    void catchUp;
+    return this.scheduledUserIds.filter((userId) => !this.cycles.has(`${userId}:${cycleKey}`));
+  }
 }
 
 class FakeProvider {
@@ -102,10 +111,11 @@ class FakeProvider {
 const user: AuthUser = { id: uid, email: 'user@example.test', passwordHash: '', emailVerifiedAt: null, status: 'ACTIVE', kycTier: 2 };
 const apps: FastifyInstance[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
-const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), provider: FakeProvider = new FakeProvider(), logger?: TransferLogger): {
+const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), provider: FakeProvider = new FakeProvider(), logger?: TransferLogger,
+  notifier?: { notify(userId: string, type: 'SPLIT_COMPLETED' | 'TRANSFER_FAILED', title: string, body: string): Promise<unknown> }): {
   app: FastifyInstance; repository: MemorySplitRepository; provider: FakeProvider; split: SplitOrchestrator; webhook: PaystackWebhookService;
 } => {
-  const split = new SplitOrchestrator(repository, provider, () => fakeDate, undefined, logger);
+  const split = new SplitOrchestrator(repository, provider, () => fakeDate, undefined, logger, notifier);
   const webhook = new PaystackWebhookService(provider, repository, split);
   const app = buildApp(); apps.push(app);
   registerSplitRoutes(app, split, webhook, { authenticate: async (header) => {
@@ -153,6 +163,44 @@ describe('split orchestration', () => {
     const result = await split.handlePayIn({ reference: 'kyc-hold', accountNumber: acct, amountKobo: 500 });
     expect(result.status).toBe('HELD_KYC'); expect(repository.credited.has('kyc-hold')).toBe(true);
     expect(repository.allocations).toHaveLength(0); expect(provider.initiated).toHaveLength(0);
+  });
+
+  it('triggers the current cycle idempotently from the available wallet', async () => {
+    const { app, repository } = setup();
+    repository.availableBalanceKobo = 1_000;
+    repository.rules = [{ id: 'save', priority: 1, kind: 'FIXED', amount: 200, destinationType: 'SAVINGS', beneficiaryId: null }];
+    const missingKey = await app.inject({ method: 'POST', url: '/pay-cycles/trigger', payload: {} , headers: { authorization: 'Bearer token' } });
+    expect(missingKey.statusCode).toBe(400);
+    const first = await app.inject({ method: 'POST', url: '/pay-cycles/trigger', payload: {}, headers: { authorization: 'Bearer token', 'idempotency-key': 'manual-cycle-1' } });
+    expect(first.statusCode).toBe(201);
+    expect(first.json().payCycle.amountKobo).toBe(1_000);
+    const duplicate = await app.inject({ method: 'POST', url: '/pay-cycles/trigger', payload: {}, headers: { authorization: 'Bearer token', 'idempotency-key': 'manual-cycle-1' } });
+    expect(duplicate.statusCode).toBe(200);
+    expect(duplicate.json().created).toBe(false);
+    expect(repository.runs).toHaveLength(1);
+    expect(repository.allocations).toHaveLength(1);
+  });
+
+  it('runs startup catch-up for enabled users whose cycle day has passed and skips an already claimed cycle', async () => {
+    const { repository, split } = setup();
+    repository.availableBalanceKobo = 500;
+    repository.scheduledUserIds = [uid];
+    const first = await split.runScheduledCycles(22, true);
+    const second = await split.runScheduledCycles(22, true);
+    expect(first).toBe(1);
+    expect(second).toBe(0);
+    expect(repository.runs).toHaveLength(1);
+  });
+
+  it('notifies once when a split completes and once when a transfer fails', async () => {
+    const notify = vi.fn(async () => undefined);
+    const { repository, split } = setup(undefined, undefined, undefined, { notify });
+    repository.rules = [{ id: 'send', priority: 1, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'notify-split', accountNumber: acct, amountKobo: 500 });
+    expect(notify).toHaveBeenCalledWith(uid, 'SPLIT_COMPLETED', 'Split completed', expect.any(String));
+    const transfer = repository.transfers[0]!;
+    await split.handleTransferEvent({ event: 'transfer.failed', reference: transfer.reference, reason: 'rejected' });
+    expect(notify).toHaveBeenCalledWith(uid, 'TRANSFER_FAILED', 'Transfer failed', expect.any(String));
   });
 
   it('keeps timed out transfers pending with their original reference', async () => {

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { PaystackApiError, TransferNotFoundError, type PaymentProvider } from '../providers/payment-provider.js';
 import { calculateSplit } from '../domain/split-engine.js';
 import { disbursementCapForTier } from './limits.js';
@@ -38,6 +39,9 @@ export type TransferWarning = {
   paystackErrorMessage: string;
 };
 export interface TransferLogger { warn(fields: TransferWarning, message: string): void; }
+export interface SplitNotificationSender {
+  notify(userId: string, type: 'SPLIT_COMPLETED' | 'TRANSFER_FAILED', title: string, body: string): Promise<unknown>;
+}
 
 export interface SplitRepository {
   findCollectionOwner(accountNumber: string): Promise<{ userId: string; kycTier: number } | null>;
@@ -51,11 +55,15 @@ export interface SplitRepository {
   createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord>;
   listPendingTransfersWithoutProviderCode(limit: number): Promise<PendingTransferRecord[]>;
   setTransferProviderCode(transferId: string, providerTransferCode: string): Promise<void>;
-  transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }>;
+  transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null; userId?: string | null }>;
   markRunFinished(runId: string, status: string): Promise<void>;
   beginWebhook(provider: string, eventKey: string, eventType: string): Promise<boolean>;
   completeWebhook(eventKey: string): Promise<void>;
   releaseWebhook(eventKey: string): Promise<void>;
+  findUserKycTier(userId: string): Promise<number | null>;
+  getAvailableBalanceKobo(userId: string): Promise<number>;
+  getCycleRun(userId: string, cycleKey: string): Promise<SplitRunRecord | null>;
+  listScheduledUserIds(cycleKey: string, dayOfMonth: number, catchUp: boolean): Promise<string[]>;
 }
 
 export type PayInEvent = { reference: string; accountNumber: string; amountKobo: number };
@@ -68,6 +76,7 @@ export class SplitOrchestrator {
     private readonly now: () => Date = () => new Date(),
     private readonly newId: () => string = randomUUID,
     private readonly logger: TransferLogger = { warn: () => undefined },
+    private readonly notifier?: SplitNotificationSender,
   ) {}
 
   public async handlePayIn(event: PayInEvent): Promise<PayInResult> {
@@ -79,11 +88,50 @@ export class SplitOrchestrator {
     const credited = await this.repository.postPayIn(owner.userId, event.reference, event.amountKobo);
     if (!credited) return { credited: false, split: false };
 
+    const cycleKey = this.currentCycleKey();
+    const result = await this.runCycle(owner, cycleKey, event.reference, event.amountKobo);
+    return { credited: true, split: result.created, ...(result.created ? { status: result.status } : {}) };
+  }
+
+  public async triggerCycle(userId: string, idempotencyKey: string): Promise<{ run: SplitRunRecord; created: boolean }> {
+    if (idempotencyKey.trim().length === 0 || idempotencyKey.length > 200) throw new Error('Invalid idempotency key');
+    const cycleKey = this.currentCycleKey();
+    const existing = await this.repository.getCycleRun(userId, cycleKey);
+    if (existing !== null) return { run: existing, created: false };
+    const kycTier = await this.repository.findUserKycTier(userId);
+    if (kycTier === null) throw new Error('User not found');
+    const amountKobo = await this.repository.getAvailableBalanceKobo(userId);
+    const referenceHash = createHash('sha256').update(`${userId}:${cycleKey}:${idempotencyKey}`).digest('hex').slice(0, 24);
+    const result = await this.runCycle({ userId, kycTier }, cycleKey, `cycle_${referenceHash}`, amountKobo);
+    const run = result.run ?? await this.repository.getCycleRun(userId, cycleKey);
+    if (run === null) throw new Error('Cycle claim could not be read');
+    return { run, created: result.created };
+  }
+
+  public async runScheduledCycles(dayOfMonth: number, catchUp = false): Promise<number> {
+    const cycleKey = this.currentCycleKey();
+    const userIds = await this.repository.listScheduledUserIds(cycleKey, dayOfMonth, catchUp);
+    let triggered = 0;
+    for (const userId of userIds) {
+      try {
+        const result = await this.triggerCycle(userId, `schedule:${cycleKey}`);
+        if (result.created) triggered += 1;
+      } catch {
+        // Each user is isolated so one invalid account cannot block other scheduled cycles.
+      }
+    }
+    return triggered;
+  }
+
+  private currentCycleKey(): string {
     const date = this.now();
-    const cycleKey = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+    return `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+  }
+
+  private async runCycle(owner: { userId: string; kycTier: number }, cycleKey: string, reference: string, amountKobo: number): Promise<{ created: boolean; run: SplitRunRecord | null; status: string }> {
     const rules = await this.repository.getActiveRules(owner.userId);
     const cap = disbursementCapForTier(owner.kycTier);
-    const runAmount = Math.min(event.amountKobo, cap);
+    const runAmount = Math.min(amountKobo, cap);
     const result = calculateSplit(runAmount, rules.map((rule) => ({
       id: rule.id,
       priority: rule.priority,
@@ -91,11 +139,11 @@ export class SplitOrchestrator {
       amount: rule.amount,
       destination: `${rule.destinationType}:${rule.beneficiaryId ?? ''}`,
     })));
-    const status = owner.kycTier < 1 ? 'HELD_KYC' : runAmount < event.amountKobo ? 'PARTIAL_TIER_LIMIT' : 'PROCESSING';
+    const status = owner.kycTier < 1 ? 'HELD_KYC' : runAmount < amountKobo ? 'PARTIAL_TIER_LIMIT' : 'PROCESSING';
     const snapshot = { rules, disbursementCapKobo: cap, split: result };
-    const run = await this.repository.claimCycleAndCreateRun(owner.userId, cycleKey, event.reference, event.amountKobo, status, snapshot);
-    if (run === null) return { credited: true, split: false };
-    if (owner.kycTier < 1) return { credited: true, split: true, status: 'HELD_KYC' };
+    const run = await this.repository.claimCycleAndCreateRun(owner.userId, cycleKey, reference, amountKobo, status, snapshot);
+    if (run === null) return { created: false, run: null, status };
+    if (owner.kycTier < 1) return { created: true, run, status: 'HELD_KYC' };
 
     const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
     const allocationByRule = new Map<string, string>();
@@ -144,7 +192,8 @@ export class SplitOrchestrator {
       await this.repository.setTransferProviderCode(transfer.id, initiated.transferCode);
     }
     await this.repository.markRunFinished(run.id, 'PROCESSING');
-    return { credited: true, split: true, status };
+    await this.notifySafely(owner.userId, 'SPLIT_COMPLETED', 'Split completed', `Your ${cycleKey} split was allocated from ${amountKobo} kobo of available balance.`);
+    return { created: true, run, status };
   }
 
   public async retryPendingTransfers(limit = 100): Promise<{ checked: number; initiated: number; alreadyKnown: number }> {
@@ -199,7 +248,15 @@ export class SplitOrchestrator {
 
   public async handleTransferEvent(event: { event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed'; reference: string; transferCode?: string; reason?: string }): Promise<boolean> {
     const result = await this.repository.transitionTransfer(event.reference, event.event, event.transferCode, event.reason);
+    if (!result.duplicate && event.event === 'transfer.failed' && result.userId !== undefined && result.userId !== null) {
+      await this.notifySafely(result.userId, 'TRANSFER_FAILED', 'Transfer failed', 'A beneficiary transfer failed and the allocated funds were returned to your available wallet.');
+    }
     return result.duplicate;
+  }
+
+  private async notifySafely(userId: string, type: 'SPLIT_COMPLETED' | 'TRANSFER_FAILED', title: string, body: string): Promise<void> {
+    if (this.notifier === undefined) return;
+    try { await this.notifier.notify(userId, type, title, body); } catch { /* Notification delivery must not interrupt ledger processing. */ }
   }
 
   private logTransferFailure(step: TransferWarning['step'], transferId: string, error: unknown): void {

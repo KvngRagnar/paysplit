@@ -24,12 +24,14 @@ export type KycFaceWarning = {
 export interface KycLogger {
   warn(fields: KycFaceWarning, message: string): void;
 }
+export interface KycResultNotifier { notify(userId: string, type: 'KYC_RESULT', title: string, body: string): Promise<unknown>; }
 
 export class KycService {
   public constructor(
     private readonly repository: KycRepository,
     private readonly provider: KycProvider,
     private readonly logger: KycLogger = { warn: () => undefined },
+    private readonly notifier?: KycResultNotifier,
   ) {}
 
   public async submitNin(userId: string, nin: string, context: KycRequestContext): Promise<KycStatusRecord> {
@@ -44,6 +46,7 @@ export class KycService {
     }
     const audit = this.audit(userId, 'KYC_NIN_VERIFICATION', status, context);
     await this.repository.saveNinResult(userId, ninHash, nin.slice(-4), status, audit);
+    await this.notifyResult(userId, status);
     if (providerFailure) throw new KycServiceError(502, 'KYC_PROVIDER_UNAVAILABLE', 'NIN verification is temporarily unavailable');
     if (status !== 'PASSED') throw new KycServiceError(422, 'NIN_VERIFICATION_FAILED', 'NIN verification failed');
     return this.repository.getStatus(userId);
@@ -80,6 +83,7 @@ export class KycService {
     }
     const audit = this.audit(userId, 'KYC_FACE_VERIFICATION', status, context);
     const record = await this.repository.saveFaceResult(userId, status, audit);
+    await this.notifyResult(userId, status);
     if (providerFailure) throw new KycServiceError(502, 'KYC_PROVIDER_UNAVAILABLE', 'Face verification is temporarily unavailable');
     if (status !== 'PASSED') throw new KycServiceError(422, 'FACE_VERIFICATION_FAILED', 'Face verification failed');
     return record;
@@ -100,6 +104,15 @@ export class KycService {
       metadata: { status },
       createdAt: new Date(),
     };
+  }
+
+  private async notifyResult(userId: string, status: string): Promise<void> {
+    if (this.notifier === undefined) return;
+    try {
+      await this.notifier.notify(userId, 'KYC_RESULT', 'Verification result', `Your identity verification status is ${status}.`);
+    } catch (error) {
+      this.logger.warn({ step: 'enrol', errorCodeStep: 'enrol', httpStatus: null, responseCode: null, errorCode: error instanceof Error ? error.name : 'UNKNOWN', enrol_liveness_checked: null, verify_liveness_checked: null, is_match: null }, 'KYC notification creation failed');
+    }
   }
 
   private logFaceFailure(

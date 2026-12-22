@@ -58,6 +58,7 @@ model User {
   collectionAccount   CollectionAccount?
   splitRuns           SplitRun[]
   kycCase             KycCase?
+  notifications        Notification[]
 }
 
 model Wallet {
@@ -210,6 +211,19 @@ model KycCase {
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
   user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+model Notification {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  type      String
+  title     String
+  body      String
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt])
 }
 
 model RefreshToken {

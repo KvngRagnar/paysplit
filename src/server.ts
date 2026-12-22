@@ -14,6 +14,10 @@ import { registerCoreRoutes } from './core/core-routes.js';
 import { PrismaSplitRepository } from './split/prisma-split-repository.js';
 import { PaystackWebhookService, SplitOrchestrator } from './split/split-orchestrator.js';
 import { registerSplitRoutes } from './split/split-routes.js';
+import { PremblyKycProvider } from './kyc/prembly-kyc-provider.js';
+import { PrismaKycRepository } from './kyc/prisma-kyc-repository.js';
+import { KycService } from './kyc/kyc-service.js';
+import { registerKycRoutes } from './kyc/kyc-routes.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -25,6 +29,7 @@ const start = async (): Promise<void> => {
   const splitRepository = new PrismaSplitRepository(prisma);
   const splitService = new SplitOrchestrator(splitRepository, paymentProvider);
   const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
+  const kycService = new KycService(new PrismaKycRepository(prisma), new PremblyKycProvider(config.PREMBLY_API_KEY));
   const mailer = createMailer(config);
   const resetDelivery = new MailerPasswordResetDelivery(
     mailer,
@@ -35,6 +40,7 @@ const start = async (): Promise<void> => {
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
   registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);
+  registerKycRoutes(app, kycService, authService);
   app.addHook('onClose', async () => prisma.$disconnect());
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });

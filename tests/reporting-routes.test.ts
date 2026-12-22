@@ -12,6 +12,9 @@ import type {
   TransactionView,
   TransferView,
 } from '../src/reporting/reporting-repository.js';
+import { summarizeStatementWallets } from '../src/reporting/reporting-repository.js';
+import { PrismaReportingRepository } from '../src/reporting/prisma-reporting-repository.js';
+import type { PrismaClient } from '@prisma/client';
 
 const userA = '11111111-1111-4111-8111-111111111111';
 const userB = '22222222-2222-4222-8222-222222222222';
@@ -42,7 +45,7 @@ class MemoryReportingRepository implements ReportingRepository {
   receipts = new Map<string, { userId: string; item: ReceiptView }>();
   transactions = new Map<string, { userId: string; item: TransactionView }>();
   statement: StatementView = {
-    from: now, to: now, openingBalanceKobo: '100', closingBalanceKobo: '130', totalCreditsKobo: '50', totalDebitsKobo: '20', entries: [],
+    from: now, to: now, openingBalanceKobo: '100', closingBalanceKobo: '130', totalCreditsKobo: '50', totalDebitsKobo: '20', wallets: [], entries: [],
   };
 
   async listTransfers(userId: string, options: { cursor?: string; limit: number; status?: string }): Promise<ReportingPage<TransferView>> {
@@ -149,6 +152,7 @@ describe('reporting routes', () => {
     const { app, repository } = setup();
     repository.statement = {
       from: now, to: now, openingBalanceKobo: '1000', totalCreditsKobo: '500', totalDebitsKobo: '200', closingBalanceKobo: '1300',
+      wallets: [],
       entries: [{ id: ids[0]!, transactionId: ids[1]!, amountKobo: '500', direction: 'CREDIT', type: 'PAY_IN', description: 'Income received', createdAt: now }],
     };
     const response = await call(app, '/statements?from=2026-12-01&to=2026-12-31');
@@ -156,5 +160,47 @@ describe('reporting routes', () => {
     const statement = response.json().statement;
     expect(BigInt(statement.openingBalanceKobo) + BigInt(statement.totalCreditsKobo) - BigInt(statement.totalDebitsKobo)).toBe(BigInt(statement.closingBalanceKobo));
     expect(statement.entries).toHaveLength(1);
+  });
+
+  it('excludes internal available-to-savings movements from statement totals while retaining wallet balances', () => {
+    const summary = summarizeStatementWallets([
+      { walletId: ids[0]!, type: 'AVAILABLE', openingBalanceKobo: '1000', closingBalanceKobo: '880', totalCreditsKobo: '0', totalDebitsKobo: '20', internalCreditsKobo: '0', internalDebitsKobo: '100' },
+      { walletId: ids[1]!, type: 'SAVINGS', openingBalanceKobo: '0', closingBalanceKobo: '100', totalCreditsKobo: '0', totalDebitsKobo: '0', internalCreditsKobo: '100', internalDebitsKobo: '0' },
+    ]);
+    expect(summary).toEqual({ openingBalanceKobo: '1000', closingBalanceKobo: '980', totalCreditsKobo: '0', totalDebitsKobo: '20' });
+    expect(BigInt(summary.openingBalanceKobo) + BigInt(summary.totalCreditsKobo) - BigInt(summary.totalDebitsKobo)).toBe(BigInt(summary.closingBalanceKobo));
+  });
+
+  it('filters savings allocation ledger movements out of repository statement totals', async () => {
+    const availableId = ids[0]!;
+    const savingsId = ids[1]!;
+    const aggregates: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      splitAllocation: { findMany: async () => [{ id: 'saving-allocation' }] },
+      wallet: { findMany: async () => [{ id: availableId, type: 'AVAILABLE' }, { id: savingsId, type: 'SAVINGS' }] },
+      ledgerEntry: {
+        aggregate: async (args: Record<string, unknown>) => {
+          aggregates.push(args);
+          const where = args.where as Record<string, unknown>;
+          const account = where.account as Record<string, unknown>;
+          const walletId = account.walletId;
+          const isInternal = where.transaction !== undefined;
+          const isExternalFilter = where.NOT !== undefined;
+          const isOpening = (where.createdAt as Record<string, unknown>).lt !== undefined;
+          if (isOpening) return { _sum: { creditKobo: walletId === availableId ? 1_000n : 0n, debitKobo: 0n } };
+          if (isInternal) return { _sum: { creditKobo: walletId === savingsId ? 100n : 0n, debitKobo: walletId === availableId ? 100n : 0n } };
+          if (isExternalFilter) return { _sum: { creditKobo: 0n, debitKobo: walletId === availableId ? 20n : 0n } };
+          return { _sum: { creditKobo: walletId === savingsId ? 100n : 0n, debitKobo: walletId === availableId ? 120n : 0n } };
+        },
+        findMany: async () => [{ id: ids[2]!, transactionId: ids[0]!, debitKobo: 20n, creditKobo: 0n, createdAt: now, transaction: { source: 'TRANSFER_FAILED' } }],
+      },
+    } as unknown as PrismaClient;
+    const statement = await new PrismaReportingRepository(fakeClient).getStatement(userA, now, now);
+    expect(statement.totalCreditsKobo).toBe('0');
+    expect(statement.totalDebitsKobo).toBe('20');
+    expect(statement.closingBalanceKobo).toBe('980');
+    expect(statement.wallets).toHaveLength(2);
+    expect(statement.wallets[0]?.internalDebitsKobo).toBe('100');
+    expect(aggregates.some((args) => (args.where as Record<string, unknown>).NOT !== undefined)).toBe(true);
   });
 });

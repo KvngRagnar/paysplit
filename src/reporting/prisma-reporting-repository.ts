@@ -9,7 +9,9 @@ import type {
   StatementView,
   TransactionView,
   TransferView,
+  WalletStatementView,
 } from './reporting-repository.js';
+import { summarizeStatementWallets } from './reporting-repository.js';
 
 type Delegate = {
   findMany(args: Record<string, unknown>): Promise<unknown[]>;
@@ -21,6 +23,8 @@ type ReportingPrismaApi = {
   splitRun: Delegate;
   ledgerTransaction: Delegate;
   ledgerEntry: Delegate;
+  wallet: Delegate;
+  splitAllocation: Delegate;
 };
 type Row = Record<string, unknown>;
 
@@ -187,17 +191,55 @@ export class PrismaReportingRepository implements ReportingRepository {
   }
 
   public async getStatement(userId: string, from: Date, to: Date): Promise<StatementView> {
-    const ownedEntry = { account: { userId, walletId: { not: null } } };
-    const before = await this.api.ledgerEntry.aggregate({ where: { ...ownedEntry, createdAt: { lt: from } }, _sum: { creditKobo: true, debitKobo: true } });
-    const inRange = await this.api.ledgerEntry.aggregate({ where: { ...ownedEntry, createdAt: { gte: from, lte: to } }, _sum: { creditKobo: true, debitKobo: true } });
-    const beforeSum = row(row(before)._sum);
-    const rangeSum = row(row(inRange)._sum);
-    const opening = BigInt(kobo(beforeSum.creditKobo)) - BigInt(kobo(beforeSum.debitKobo));
-    const credits = BigInt(kobo(rangeSum.creditKobo));
-    const debits = BigInt(kobo(rangeSum.debitKobo));
+    const savingAllocations = await this.api.splitAllocation.findMany({
+      where: { destinationType: 'SAVINGS', splitRun: { userId } }, select: { id: true },
+    });
+    const savingsReferences = savingAllocations.map((value) => String(row(value).id));
+    const internalWhere = savingsReferences.length === 0 ? undefined : {
+      transaction: { is: { source: 'SPLIT_ALLOCATION', sourceReference: { in: savingsReferences } } },
+    };
+    const externalWhere = savingsReferences.length === 0 ? {} : {
+      NOT: { transaction: { is: { source: 'SPLIT_ALLOCATION', sourceReference: { in: savingsReferences } } } },
+    };
+    const walletsRaw = await this.api.wallet.findMany({ where: { userId }, select: { id: true, type: true }, orderBy: { type: 'asc' } });
+    const wallets: WalletStatementView[] = [];
+    for (const walletValue of walletsRaw) {
+      const wallet = row(walletValue);
+      const walletEntries = { account: { userId, walletId: String(wallet.id) } };
+      const openingAggregate = row(await this.api.ledgerEntry.aggregate({
+        where: { ...walletEntries, createdAt: { lt: from } }, _sum: { creditKobo: true, debitKobo: true },
+      }));
+      const allRangeAggregate = row(await this.api.ledgerEntry.aggregate({
+        where: { ...walletEntries, createdAt: { gte: from, lte: to } }, _sum: { creditKobo: true, debitKobo: true },
+      }));
+      const externalRangeAggregate = row(await this.api.ledgerEntry.aggregate({
+        where: { ...walletEntries, ...externalWhere, createdAt: { gte: from, lte: to } }, _sum: { creditKobo: true, debitKobo: true },
+      }));
+      const internalRangeAggregate = internalWhere === undefined ? { _sum: {} } : row(await this.api.ledgerEntry.aggregate({
+        where: { ...walletEntries, ...internalWhere, createdAt: { gte: from, lte: to } }, _sum: { creditKobo: true, debitKobo: true },
+      }));
+      const openingSum = row(openingAggregate._sum);
+      const allSum = row(allRangeAggregate._sum);
+      const externalSum = row(externalRangeAggregate._sum);
+      const internalSum = row(internalRangeAggregate._sum);
+      const walletOpening = BigInt(kobo(openingSum.creditKobo)) - BigInt(kobo(openingSum.debitKobo));
+      const walletAllCredits = BigInt(kobo(allSum.creditKobo));
+      const walletAllDebits = BigInt(kobo(allSum.debitKobo));
+      const walletCredits = BigInt(kobo(externalSum.creditKobo));
+      const walletDebits = BigInt(kobo(externalSum.debitKobo));
+      const walletInternalCredits = BigInt(kobo(internalSum.creditKobo));
+      const walletInternalDebits = BigInt(kobo(internalSum.debitKobo));
+      const walletClosing = walletOpening + walletAllCredits - walletAllDebits;
+      wallets.push({
+        walletId: String(wallet.id), type: wallet.type as 'AVAILABLE' | 'SAVINGS',
+        openingBalanceKobo: walletOpening.toString(), closingBalanceKobo: walletClosing.toString(),
+        totalCreditsKobo: walletCredits.toString(), totalDebitsKobo: walletDebits.toString(),
+        internalCreditsKobo: walletInternalCredits.toString(), internalDebitsKobo: walletInternalDebits.toString(),
+      });
+    }
     const entriesRaw = await this.api.ledgerEntry.findMany({
-      where: { ...ownedEntry, createdAt: { gte: from, lte: to } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      include: { transaction: { select: { source: true } } },
+      where: { account: { userId, walletId: { not: null } }, ...externalWhere, createdAt: { gte: from, lte: to } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], include: { transaction: { select: { source: true } } },
     });
     const entries: StatementEntry[] = entriesRaw.map((value) => {
       const entry = row(value);
@@ -206,9 +248,7 @@ export class PrismaReportingRepository implements ReportingRepository {
       return { id: String(entry.id), transactionId: String(entry.transactionId), amountKobo: kobo(debit > 0n ? debit : entry.creditKobo),
         direction: debit > 0n ? 'DEBIT' : 'CREDIT', type: source, description: descriptionFor(source), createdAt: dateValue(entry.createdAt) };
     });
-    return {
-      from, to, openingBalanceKobo: opening.toString(), totalCreditsKobo: credits.toString(), totalDebitsKobo: debits.toString(),
-      closingBalanceKobo: (opening + credits - debits).toString(), entries,
-    };
+    const summary = summarizeStatementWallets(wallets);
+    return { from, to, ...summary, wallets, entries };
   }
 }

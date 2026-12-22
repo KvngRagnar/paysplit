@@ -59,7 +59,30 @@ export type StatementView = {
   closingBalanceKobo: string;
   totalCreditsKobo: string;
   totalDebitsKobo: string;
+  wallets: WalletStatementView[];
   entries: StatementEntry[];
+};
+
+export type WalletStatementView = {
+  walletId: string;
+  type: 'AVAILABLE' | 'SAVINGS';
+  openingBalanceKobo: string;
+  closingBalanceKobo: string;
+  totalCreditsKobo: string;
+  totalDebitsKobo: string;
+  internalCreditsKobo: string;
+  internalDebitsKobo: string;
+};
+
+export const summarizeStatementWallets = (wallets: WalletStatementView[]): Pick<StatementView,
+  'openingBalanceKobo' | 'closingBalanceKobo' | 'totalCreditsKobo' | 'totalDebitsKobo'> => {
+  const sum = (key: keyof WalletStatementView): bigint => wallets.reduce((total, wallet) => total + BigInt(wallet[key]), 0n);
+  return {
+    openingBalanceKobo: sum('openingBalanceKobo').toString(),
+    closingBalanceKobo: sum('closingBalanceKobo').toString(),
+    totalCreditsKobo: sum('totalCreditsKobo').toString(),
+    totalDebitsKobo: sum('totalDebitsKobo').toString(),
+  };
 };
 
 export type ReceiptView = {

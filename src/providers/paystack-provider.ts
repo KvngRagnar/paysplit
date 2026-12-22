@@ -6,6 +6,7 @@ import {
   type CreateTransferRecipientInput,
   type InitiateTransferInput,
   type PaymentProvider,
+  PaystackApiError,
   type ResolvedAccount,
   type TransferRecipient,
   type TransferResult,
@@ -14,7 +15,7 @@ import { SandboxCollectionProvider } from './sandbox-collection-provider.js';
 
 const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
-type PaystackEnvelope<T> = { status: boolean; data?: T };
+type PaystackEnvelope<T> = { status: boolean; data?: T; message?: string };
 type ResolveData = { account_number: string; account_name: string; bank_id?: number };
 type RecipientData = {
   recipient_code: string;
@@ -146,14 +147,19 @@ export class PaystackProvider implements PaymentProvider {
       throw new Error('Paystack API request failed before receiving a response');
     }
 
-    if (!response.ok) throw new Error(`Paystack API request failed (HTTP ${response.status})`);
     let envelope: PaystackEnvelope<T>;
     try {
       envelope = await response.json() as PaystackEnvelope<T>;
     } catch {
-      throw new Error('Paystack API returned an invalid response');
+      throw new PaystackApiError(response.status, 'Paystack returned an invalid response', response.status === 404);
     }
-    if (!envelope.status || envelope.data === undefined) throw new Error('Paystack API request was not successful');
+    if (!response.ok || !envelope.status || envelope.data === undefined) {
+      const rawProviderMessage = typeof envelope.message === 'string' && envelope.message.length > 0
+        ? envelope.message
+        : 'Paystack request was not successful';
+      const providerMessage = rawProviderMessage.replaceAll(this.secretKey, '[REDACTED]');
+      throw new PaystackApiError(response.status, providerMessage, response.status === 404 || /not found/i.test(providerMessage));
+    }
     return envelope.data;
   }
 }

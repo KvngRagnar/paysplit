@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { ActiveRule, SplitRepository, SplitRunRecord, TransferRecord } from './split-orchestrator.js';
+import type { ActiveRule, PendingTransferRecord, SplitRepository, SplitRunRecord, TransferRecord } from './split-orchestrator.js';
 
 type Tx = Prisma.TransactionClient;
 type OwnerRow = { userId: string; kycTier: number };
@@ -122,6 +122,30 @@ export class PrismaSplitRepository implements SplitRepository {
       RETURNING "id", "reference", "status", "beneficiaryId", "amountKobo", "providerTransferCode"
     `;
     const row = rows[0]; if (row === undefined) throw new Error('Transfer insert failed'); return transferRecord(row);
+  }
+
+  public async listPendingTransfersWithoutProviderCode(limit: number): Promise<PendingTransferRecord[]> {
+    const rows = await this.prisma.$queryRaw<Array<Omit<PendingTransferRecord, 'amountKobo'> & { amountKobo: bigint }>>`
+      SELECT "transfer"."id" AS "transferId", "transfer"."reference", "transfer"."amountKobo",
+        "transfer"."beneficiaryId", "run"."userId", "beneficiary"."paystackRecipientCode" AS "recipientCode",
+        "beneficiary"."name" AS "beneficiaryName", "beneficiary"."accountNumber", "beneficiary"."bankCode"
+      FROM "Transfer" AS "transfer"
+      JOIN "SplitAllocation" AS "allocation" ON "allocation"."id" = "transfer"."allocationId"
+      JOIN "SplitRun" AS "run" ON "run"."id" = "allocation"."splitRunId"
+      JOIN "Beneficiary" AS "beneficiary" ON "beneficiary"."id" = "transfer"."beneficiaryId"
+      WHERE "transfer"."status" = 'PENDING' AND "transfer"."providerTransferCode" IS NULL
+        AND "beneficiary"."userId" = "run"."userId"
+      ORDER BY "transfer"."createdAt", "transfer"."id"
+      LIMIT ${limit}
+    `;
+    return rows.map((item) => ({ ...item, amountKobo: safeKoboNumber(item.amountKobo) }));
+  }
+
+  public async setTransferProviderCode(transferId: string, providerTransferCode: string): Promise<void> {
+    await this.prisma.$executeRaw`
+      UPDATE "Transfer" SET "providerTransferCode" = ${providerTransferCode}, "updatedAt" = CURRENT_TIMESTAMP
+      WHERE "id" = ${transferId}::uuid AND "status" = 'PENDING' AND "providerTransferCode" IS NULL
+    `;
   }
 
   public async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {

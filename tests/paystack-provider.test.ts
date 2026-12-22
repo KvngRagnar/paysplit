@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { PaystackProvider } from '../src/providers/paystack-provider.js';
-import { PaystackDedicatedAccountUnavailableError } from '../src/providers/payment-provider.js';
+import { PaystackApiError, PaystackDedicatedAccountUnavailableError } from '../src/providers/payment-provider.js';
 
 const TEST_KEY = '<PAYSTACK_SECRET_KEY>';
 
@@ -76,6 +76,16 @@ describe('PaystackProvider API methods', () => {
     );
   });
 
+  it('marks a Paystack not-found response so retry logic can safely re-initiate', async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(
+      JSON.stringify({ status: false, message: 'Transfer not found' }), { status: 404, headers: { 'content-type': 'application/json' } },
+    ));
+    const provider = new PaystackProvider(TEST_KEY, 'sandbox', fetchMock);
+    await expect(provider.verifyTransfer('paysplit_transfer_0001')).rejects.toMatchObject({
+      name: 'PaystackApiError', httpStatus: 404, notFound: true, providerMessage: 'Transfer not found',
+    });
+  });
+
   it('uses sandbox collection numbers without calling Paystack and refuses DVA mode', async () => {
     const fetchMock = fetchReturning({});
     const sandboxProvider = new PaystackProvider(TEST_KEY, 'sandbox', fetchMock);
@@ -96,11 +106,14 @@ describe('PaystackProvider API methods', () => {
   });
 
   it('does not include response bodies or authorization material in API errors', async () => {
-    const fetchMock = vi.fn<typeof fetch>(async () => responseWith({ status: false, message: TEST_KEY }, 403));
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(
+      JSON.stringify({ status: false, message: TEST_KEY }), { status: 403, headers: { 'content-type': 'application/json' } },
+    ));
     const provider = new PaystackProvider(TEST_KEY, 'sandbox', fetchMock);
-    await expect(provider.resolveAccount({ accountNumber: '0001234567', bankCode: '058' })).rejects.toThrow(
-      'Paystack API request failed (HTTP 403)',
-    );
+    await expect(provider.resolveAccount({ accountNumber: '0001234567', bankCode: '058' })).rejects.toMatchObject({
+      name: 'PaystackApiError', httpStatus: 403, providerMessage: '[REDACTED]',
+    });
+    await expect(provider.verifyTransfer('paysplit_transfer_0001')).rejects.toBeInstanceOf(PaystackApiError);
   });
 });
 

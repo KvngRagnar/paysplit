@@ -4,7 +4,8 @@ import { AuthError } from '../src/auth/auth-service.js';
 import type { AuthUser } from '../src/auth/auth-repository.js';
 import { buildApp } from '../src/app.js';
 import { registerSplitRoutes } from '../src/split/split-routes.js';
-import { PaystackWebhookService, SplitOrchestrator, type ActiveRule, type SplitRepository, type SplitRunRecord, type TransferRecord } from '../src/split/split-orchestrator.js';
+import { PaystackApiError } from '../src/providers/payment-provider.js';
+import { PaystackWebhookService, SplitOrchestrator, type ActiveRule, type SplitRepository, type SplitRunRecord, type TransferRecord, type TransferLogger, type TransferWarning } from '../src/split/split-orchestrator.js';
 
 const uid = '11111111-1111-4111-8111-111111111111';
 const benefId = '22222222-2222-4222-8222-222222222222';
@@ -24,6 +25,7 @@ class MemorySplitRepository implements SplitRepository {
   reversed: string[] = [];
   webhookKeys = new Set<string>();
   availableBalanceKobo = 0;
+  recipientCode: string | null = 'RCP_1';
   serial = 0;
   private id(): string { this.serial += 1; return `33333333-3333-4333-8333-${String(this.serial).padStart(12, '0')}`; }
   async findCollectionOwner(accountNumber: string): Promise<{ userId: string; kycTier: number } | null> { return accountNumber === this.accountNumber ? this.owner : null; }
@@ -35,9 +37,9 @@ class MemorySplitRepository implements SplitRepository {
   }
   async getActiveRules(userId: string): Promise<ActiveRule[]> { return userId === uid ? this.rules : []; }
   async getBeneficiary(userId: string, beneficiaryId: string): Promise<{ id: string; name: string; accountNumber: string; bankCode: string; recipientCode: string | null } | null> {
-    return userId === uid && beneficiaryId === benefId ? { id: benefId, name: 'A Beneficiary', accountNumber: '0123456789', bankCode: '001', recipientCode: 'RCP_1' } : null;
+    return userId === uid && beneficiaryId === benefId ? { id: benefId, name: 'A Beneficiary', accountNumber: '0123456789', bankCode: '001', recipientCode: this.recipientCode } : null;
   }
-  async saveRecipient(): Promise<void> {}
+  async saveRecipient(_userId: string, _beneficiaryId: string, recipientCode: string): Promise<void> { this.recipientCode = recipientCode; }
   async postAllocation(_runId: string, id: string, destinationType: 'BENEFICIARY' | 'SAVINGS', beneficiaryId: string | null, amountKobo: number, status: string, skipReason: string | null): Promise<void> {
     this.availableBalanceKobo -= amountKobo;
     this.allocations.push({ id, destinationType, beneficiaryId, amountKobo, status, skipReason });
@@ -45,6 +47,16 @@ class MemorySplitRepository implements SplitRepository {
   async createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord> {
     const row: TransferRecord = { id: this.id(), reference, status: 'PENDING', beneficiaryId, amountKobo, providerTransferCode: null };
     this.transfers.push(row); void allocationId; return row;
+  }
+  async listPendingTransfersWithoutProviderCode(): Promise<Array<{ transferId: string; reference: string; amountKobo: number; beneficiaryId: string; userId: string; recipientCode: string | null; beneficiaryName: string; accountNumber: string; bankCode: string }>> {
+    return this.transfers.filter((transfer) => transfer.status === 'PENDING' && transfer.providerTransferCode === null).map((transfer) => ({
+      transferId: transfer.id, reference: transfer.reference, amountKobo: transfer.amountKobo, beneficiaryId: transfer.beneficiaryId,
+      userId: uid, recipientCode: this.recipientCode, beneficiaryName: 'A Beneficiary', accountNumber: '0123456789', bankCode: '001',
+    }));
+  }
+  async setTransferProviderCode(transferId: string, providerTransferCode: string): Promise<void> {
+    const transfer = this.transfers.find((item) => item.id === transferId);
+    if (transfer !== undefined && transfer.providerTransferCode === null) transfer.providerTransferCode = providerTransferCode;
   }
   async transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }> {
     const row = this.transfers.find((item) => item.reference === reference); if (row === undefined) return { duplicate: false, transfer: null };
@@ -63,12 +75,23 @@ class MemorySplitRepository implements SplitRepository {
 class FakeProvider {
   initiated: Array<{ reference: string; amountKobo: number }> = [];
   throwInitiation = false;
+  throwRecipient = false;
+  recipientCalls = 0;
+  verifiedReferences: string[] = [];
+  knownReferences = new Set<string>();
   async createTransferRecipient(): Promise<{ recipientCode: string; name: string; accountNumber: string; bankCode: string; currency: string }> {
+    this.recipientCalls += 1;
+    if (this.throwRecipient) throw new PaystackApiError(422, 'Recipient could not be created');
     return { recipientCode: 'RCP_1', name: 'A Beneficiary', accountNumber: '0123456789', bankCode: '001', currency: 'NGN' };
   }
   async initiateTransfer(input: { amountKobo: number; reference: string }): Promise<{ reference: string; transferCode: string; amountKobo: number; currency: string; status: string }> {
     this.initiated.push({ reference: input.reference, amountKobo: input.amountKobo }); if (this.throwInitiation) throw new Error('network timeout');
     return { reference: input.reference, transferCode: 'TR_1', amountKobo: input.amountKobo, currency: 'NGN', status: 'pending' };
+  }
+  async verifyTransfer(reference: string): Promise<{ reference: string; transferCode: string; amountKobo: number; currency: string; status: string }> {
+    this.verifiedReferences.push(reference);
+    if (!this.knownReferences.has(reference)) throw new PaystackApiError(404, 'Transfer not found', true);
+    return { reference, transferCode: 'TR_KNOWN', amountKobo: 1, currency: 'NGN', status: 'pending' };
   }
   verifyWebhookSignature(_rawBody: Buffer, signature: string): boolean { return signature === 'valid-signature'; }
   signSandboxWebhook(): string { return 'valid-signature'; }
@@ -77,10 +100,10 @@ class FakeProvider {
 const user: AuthUser = { id: uid, email: 'user@example.test', passwordHash: '', emailVerifiedAt: null, status: 'ACTIVE', kycTier: 2 };
 const apps: FastifyInstance[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
-const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), provider: FakeProvider = new FakeProvider()): {
+const setup = (repository: MemorySplitRepository = new MemorySplitRepository(), provider: FakeProvider = new FakeProvider(), logger?: TransferLogger): {
   app: FastifyInstance; repository: MemorySplitRepository; provider: FakeProvider; split: SplitOrchestrator; webhook: PaystackWebhookService;
 } => {
-  const split = new SplitOrchestrator(repository, provider, () => fakeDate);
+  const split = new SplitOrchestrator(repository, provider, () => fakeDate, undefined, logger);
   const webhook = new PaystackWebhookService(provider, repository, split);
   const app = buildApp(); apps.push(app);
   registerSplitRoutes(app, split, webhook, { authenticate: async (header) => {
@@ -131,11 +154,77 @@ describe('split orchestration', () => {
   });
 
   it('keeps timed out transfers pending with their original reference', async () => {
-    const { repository, provider, split } = setup(); provider.throwInitiation = true;
+    const warnings: TransferWarning[] = [];
+    const repository = new MemorySplitRepository();
+    const provider = new FakeProvider(); provider.throwInitiation = true;
+    const { split } = setup(repository, provider, { warn: (fields): void => { warnings.push(fields); } });
     repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
     await split.handlePayIn({ reference: 'timeout-ref', accountNumber: acct, amountKobo: 500 });
     expect(repository.transfers).toHaveLength(1); expect(repository.transfers[0]?.status).toBe('PENDING');
     expect(provider.initiated).toHaveLength(1);
+    expect(warnings).toMatchObject([{ step: 'transfer', transferId: repository.transfers[0]?.id, paystackHttpStatus: null, paystackErrorMessage: 'network timeout' }]);
+  });
+
+  it('logs recipient creation failures and leaves the transfer pending', async () => {
+    const warnings: TransferWarning[] = [];
+    const repository = new MemorySplitRepository();
+    repository.recipientCode = null;
+    const provider = new FakeProvider(); provider.throwRecipient = true;
+    const { split } = setup(repository, provider, { warn: (fields): void => { warnings.push(fields); } });
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'recipient-failure', accountNumber: acct, amountKobo: 500 });
+    expect(repository.transfers[0]?.status).toBe('PENDING');
+    expect(repository.transfers[0]?.providerTransferCode).toBeNull();
+    expect(provider.initiated).toHaveLength(0);
+    expect(warnings).toMatchObject([{ step: 'recipient', transferId: repository.transfers[0]?.id, paystackHttpStatus: 422, paystackErrorMessage: 'Recipient could not be created' }]);
+  });
+
+  it('retries a pending transfer by verifying first and reuses its stable reference', async () => {
+    const repository = new MemorySplitRepository();
+    repository.recipientCode = null;
+    const provider = new FakeProvider(); provider.throwRecipient = true;
+    const { split } = setup(repository, provider);
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'retry-pending', accountNumber: acct, amountKobo: 500 });
+    const stableReference = repository.transfers[0]!.reference;
+    provider.throwRecipient = false;
+    await expect(split.retryPendingTransfers()).resolves.toEqual({ checked: 1, initiated: 1, alreadyKnown: 0 });
+    await expect(split.retryPendingTransfers()).resolves.toEqual({ checked: 0, initiated: 0, alreadyKnown: 0 });
+    expect(provider.verifiedReferences).toEqual([stableReference]);
+    expect(provider.initiated).toEqual([{ reference: stableReference, amountKobo: 100 }]);
+    expect(provider.recipientCalls).toBe(2);
+    expect(repository.transfers[0]?.providerTransferCode).toBe('TR_1');
+  });
+
+  it('does not re-initiate when Paystack already knows the stable reference', async () => {
+    const repository = new MemorySplitRepository();
+    repository.recipientCode = null;
+    const provider = new FakeProvider(); provider.throwRecipient = true;
+    const { split } = setup(repository, provider);
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'already-known', accountNumber: acct, amountKobo: 500 });
+    const stableReference = repository.transfers[0]!.reference;
+    provider.throwRecipient = false;
+    provider.knownReferences.add(stableReference);
+    await expect(split.retryPendingTransfers()).resolves.toEqual({ checked: 1, initiated: 0, alreadyKnown: 1 });
+    expect(provider.verifiedReferences).toEqual([stableReference]);
+    expect(provider.initiated).toHaveLength(0);
+    expect(repository.transfers[0]?.providerTransferCode).toBe('TR_KNOWN');
+  });
+
+  it('exposes retry-pending only to authenticated sandbox or development callers', async () => {
+    const repository = new MemorySplitRepository();
+    const { app, split, webhook } = setup(repository);
+    const authorized = await app.inject({ method: 'POST', url: '/admin/transfers/retry-pending', headers: { authorization: 'Bearer token' } });
+    expect(authorized.statusCode).toBe(200);
+    expect(authorized.json().retry).toEqual({ checked: 0, initiated: 0, alreadyKnown: 0 });
+    const denied = await app.inject({ method: 'POST', url: '/admin/transfers/retry-pending' });
+    expect(denied.statusCode).toBe(401);
+
+    const productionApp = buildApp(); apps.push(productionApp);
+    registerSplitRoutes(productionApp, split, webhook, { authenticate: async () => user }, 'sandbox', 'production');
+    const hidden = await productionApp.inject({ method: 'POST', url: '/admin/transfers/retry-pending', headers: { authorization: 'Bearer token' } });
+    expect(hidden.statusCode).toBe(404);
   });
 
   it('dedupes signed webhooks, reverses failed transfers, and rejects bad signatures with 401', async () => {
@@ -155,6 +244,17 @@ describe('split orchestration', () => {
     const signed = webhook.signSandboxPayload({ event: 'paysplit.sandbox.payin', data: { reference: 'r', account_number: acct, amount: 100 } });
     const accepted = await app.inject({ method: 'POST', url: '/webhooks/paystack', payload: signed.rawBody, headers: { 'content-type': 'application/json', 'x-paystack-signature': signed.signature } });
     expect(accepted.statusCode).toBe(200);
+  });
+
+  it('marks a pending transfer successful when its success webhook arrives', async () => {
+    const { repository, split, webhook } = setup();
+    repository.rules = [{ id: 'send', priority: 0, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'success-webhook', accountNumber: acct, amountKobo: 500 });
+    const transfer = repository.transfers[0]!;
+    const event = { event: 'transfer.success', data: { reference: transfer.reference, transfer_code: 'TR_SUCCESS' } };
+    await webhook.handle(Buffer.from(JSON.stringify(event)), 'valid-signature', event);
+    expect(transfer.status).toBe('SUCCESS');
+    expect(transfer.providerTransferCode).toBe('TR_SUCCESS');
   });
 
   it('sandbox pay-in is authenticated and clearly labeled', async () => {

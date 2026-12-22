@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { PaymentProvider } from '../providers/payment-provider.js';
+import { PaystackApiError, type PaymentProvider } from '../providers/payment-provider.js';
 import { calculateSplit } from '../domain/split-engine.js';
 import { disbursementCapForTier } from './limits.js';
 
@@ -20,6 +20,24 @@ export type TransferRecord = {
   providerTransferCode: string | null;
 };
 export type SplitRunRecord = { id: string; userId: string; cycleKey: string; status: string; amountKobo: number };
+export type PendingTransferRecord = {
+  transferId: string;
+  reference: string;
+  amountKobo: number;
+  beneficiaryId: string;
+  userId: string;
+  recipientCode: string | null;
+  beneficiaryName: string;
+  accountNumber: string;
+  bankCode: string;
+};
+export type TransferWarning = {
+  step: 'recipient' | 'transfer';
+  transferId: string;
+  paystackHttpStatus: number | null;
+  paystackErrorMessage: string;
+};
+export interface TransferLogger { warn(fields: TransferWarning, message: string): void; }
 
 export interface SplitRepository {
   findCollectionOwner(accountNumber: string): Promise<{ userId: string; kycTier: number } | null>;
@@ -31,6 +49,8 @@ export interface SplitRepository {
   saveRecipient(userId: string, beneficiaryId: string, recipientCode: string): Promise<void>;
   postAllocation(runId: string, allocationId: string, destinationType: 'BENEFICIARY' | 'SAVINGS', beneficiaryId: string | null, amountKobo: number, status: string, skipReason: string | null): Promise<void>;
   createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord>;
+  listPendingTransfersWithoutProviderCode(limit: number): Promise<PendingTransferRecord[]>;
+  setTransferProviderCode(transferId: string, providerTransferCode: string): Promise<void>;
   transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }>;
   markRunFinished(runId: string, status: string): Promise<void>;
   beginWebhook(provider: string, eventKey: string, eventType: string): Promise<boolean>;
@@ -44,9 +64,10 @@ export type PayInResult = { credited: boolean; split: boolean; sandboxOnly?: tru
 export class SplitOrchestrator {
   public constructor(
     private readonly repository: SplitRepository,
-    private readonly provider: Pick<PaymentProvider, 'createTransferRecipient' | 'initiateTransfer'>,
+    private readonly provider: Pick<PaymentProvider, 'createTransferRecipient' | 'initiateTransfer' | 'verifyTransfer'>,
     private readonly now: () => Date = () => new Date(),
     private readonly newId: () => string = randomUUID,
+    private readonly logger: TransferLogger = { warn: () => undefined },
   ) {}
 
   public async handlePayIn(event: PayInEvent): Promise<PayInResult> {
@@ -97,28 +118,77 @@ export class SplitOrchestrator {
       const beneficiary = await this.repository.getBeneficiary(owner.userId, rule.beneficiaryId);
       const amountKobo = result.allocations.find((item) => item.ruleId === ruleId)?.allocatedKobo ?? 0;
       const reference = `ps_${this.newId().replaceAll('-', '').slice(0, 42)}`;
-      await this.repository.createTransfer(allocationId, rule.beneficiaryId, amountKobo, reference);
+      const transfer = await this.repository.createTransfer(allocationId, rule.beneficiaryId, amountKobo, reference);
       if (beneficiary === null) continue;
       let recipientCode = beneficiary.recipientCode;
       if (recipientCode === null) {
+        let created: Awaited<ReturnType<PaymentProvider['createTransferRecipient']>>;
         try {
-          const created = await this.provider.createTransferRecipient({ name: beneficiary.name, accountNumber: beneficiary.accountNumber, bankCode: beneficiary.bankCode });
-          recipientCode = created.recipientCode;
-          await this.repository.saveRecipient(owner.userId, beneficiary.id, recipientCode);
-        } catch {
+          created = await this.provider.createTransferRecipient({ name: beneficiary.name, accountNumber: beneficiary.accountNumber, bankCode: beneficiary.bankCode, currency: 'NGN' });
+        } catch (error) {
+          this.logTransferFailure('recipient', transfer.id, error);
           continue;
         }
+        recipientCode = created.recipientCode;
+        await this.repository.saveRecipient(owner.userId, beneficiary.id, recipientCode);
       }
+      let initiated: Awaited<ReturnType<PaymentProvider['initiateTransfer']>>;
       try {
-        const initiated = await this.provider.initiateTransfer({ amountKobo, recipientCode, reference });
+        initiated = await this.provider.initiateTransfer({ amountKobo, recipientCode, reference });
         // Provider acceptance is not settlement; webhook/status polling performs the terminal transition.
-        void initiated;
-      } catch {
+      } catch (error) {
+        this.logTransferFailure('transfer', transfer.id, error);
         // Keep the original reference and PENDING state for reconciliation; never submit with a new reference.
+        continue;
       }
+      await this.repository.setTransferProviderCode(transfer.id, initiated.transferCode);
     }
     await this.repository.markRunFinished(run.id, 'PROCESSING');
     return { credited: true, split: true, status };
+  }
+
+  public async retryPendingTransfers(limit = 100): Promise<{ checked: number; initiated: number; alreadyKnown: number }> {
+    const transfers = await this.repository.listPendingTransfersWithoutProviderCode(limit);
+    let initiated = 0;
+    let alreadyKnown = 0;
+    for (const transfer of transfers) {
+      try {
+        const known = await this.provider.verifyTransfer(transfer.reference);
+        if (known.transferCode.length > 0) await this.repository.setTransferProviderCode(transfer.transferId, known.transferCode);
+        alreadyKnown += 1;
+        continue;
+      } catch (error) {
+        if (!(error instanceof PaystackApiError) || !error.notFound) {
+          this.logTransferFailure('transfer', transfer.transferId, error);
+          continue;
+        }
+      }
+
+      let recipientCode = transfer.recipientCode;
+      if (recipientCode === null) {
+        let recipient: Awaited<ReturnType<PaymentProvider['createTransferRecipient']>>;
+        try {
+          recipient = await this.provider.createTransferRecipient({
+            name: transfer.beneficiaryName, accountNumber: transfer.accountNumber, bankCode: transfer.bankCode, currency: 'NGN',
+          });
+        } catch (error) {
+          this.logTransferFailure('recipient', transfer.transferId, error);
+          continue;
+        }
+        recipientCode = recipient.recipientCode;
+        await this.repository.saveRecipient(transfer.userId, transfer.beneficiaryId, recipientCode);
+      }
+      let result: Awaited<ReturnType<PaymentProvider['initiateTransfer']>>;
+      try {
+        result = await this.provider.initiateTransfer({ amountKobo: transfer.amountKobo, recipientCode, reference: transfer.reference, currency: 'NGN' });
+      } catch (error) {
+        this.logTransferFailure('transfer', transfer.transferId, error);
+        continue;
+      }
+      await this.repository.setTransferProviderCode(transfer.transferId, result.transferCode);
+      initiated += 1;
+    }
+    return { checked: transfers.length, initiated, alreadyKnown };
   }
 
   public async sandboxAccountNumber(userId: string): Promise<string> {
@@ -130,6 +200,17 @@ export class SplitOrchestrator {
   public async handleTransferEvent(event: { event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed'; reference: string; transferCode?: string; reason?: string }): Promise<boolean> {
     const result = await this.repository.transitionTransfer(event.reference, event.event, event.transferCode, event.reason);
     return result.duplicate;
+  }
+
+  private logTransferFailure(step: TransferWarning['step'], transferId: string, error: unknown): void {
+    const status = error instanceof PaystackApiError ? error.httpStatus : null;
+    const message = error instanceof PaystackApiError
+      ? error.providerMessage
+      : error instanceof Error ? error.message : 'Unknown provider error';
+    this.logger.warn({
+      step, transferId, paystackHttpStatus: status,
+      paystackErrorMessage: message.replace(/\b\d{10,}\b/g, '[REDACTED_ACCOUNT]'),
+    }, 'Paystack transfer operation failed');
   }
 }
 

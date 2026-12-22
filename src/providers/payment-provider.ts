@@ -31,6 +31,17 @@ export type TransferResult = {
   status: string;
 };
 
+export class PaystackApiError extends Error {
+  public constructor(
+    public readonly httpStatus: number | null,
+    public readonly providerMessage: string,
+    public readonly notFound = false,
+  ) {
+    super(providerMessage);
+    this.name = 'PaystackApiError';
+  }
+}
+
 export type CollectionAccount = {
   accountNumber: string;
   accountName: string;

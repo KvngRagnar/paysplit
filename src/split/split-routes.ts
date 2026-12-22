@@ -24,6 +24,7 @@ export const registerSplitRoutes = (
   webhook: PaystackWebhookService,
   authService: Pick<AuthService, 'authenticate'>,
   collectionMode: 'sandbox' | 'paystack_dva',
+  environment: 'development' | 'test' | 'production' = 'test',
 ): void => {
   app.post('/webhooks/paystack', async (request, reply) => {
     const rawBody = request.rawBody;
@@ -68,5 +69,13 @@ export const registerSplitRoutes = (
     } catch (error) {
       return sendError(reply, request, error);
     }
+  });
+
+  app.post('/admin/transfers/retry-pending', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
+    if (collectionMode !== 'sandbox' || (environment !== 'development' && environment !== 'test')) {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
+    }
+    const result = await split.retryPendingTransfers();
+    return reply.code(200).send({ retry: result });
   });
 };

@@ -31,7 +31,12 @@ export const buildApp = (logger: FastifyServerOptions['logger'] = false): Fastif
     const statusCode = candidateStatusCode >= 400 && candidateStatusCode < 500
       ? candidateStatusCode
       : 500;
-    const code = statusCode === 400 ? 'INVALID_BODY' : statusCode === 404 ? 'NOT_FOUND' : 'INTERNAL_ERROR';
+    const errorCode = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : undefined;
+    const code = errorCode === 'INVALID_JSON'
+      ? 'INVALID_JSON'
+      : statusCode === 400 ? 'INVALID_BODY' : statusCode === 404 ? 'NOT_FOUND' : 'INTERNAL_ERROR';
     const message = statusCode < 500 && error instanceof Error ? error.message : 'An internal error occurred';
     if (statusCode >= 500) {
       const errorName = error instanceof Error ? error.name : typeof error;

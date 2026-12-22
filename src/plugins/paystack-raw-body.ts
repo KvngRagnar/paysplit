@@ -12,10 +12,17 @@ export const registerPaystackRawBodyParser = (app: FastifyInstance): void => {
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (request, body, done) => {
     const rawBody = Buffer.from(body);
     request.rawBody = rawBody;
+    if (rawBody.length === 0) {
+      done(null, {});
+      return;
+    }
     try {
       done(null, JSON.parse(rawBody.toString('utf8')) as unknown);
     } catch {
-      done(new Error('Invalid JSON request body'));
+      const error = new Error('Request body contains invalid JSON') as Error & { statusCode: number; code: string };
+      error.statusCode = 400;
+      error.code = 'INVALID_JSON';
+      done(error);
     }
   });
 };

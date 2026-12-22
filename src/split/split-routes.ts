@@ -1,0 +1,69 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import type { AuthService } from '../auth/auth-service.js';
+import { createAuthenticatePreHandler } from '../auth/auth-routes.js';
+import { PaystackWebhookService, SplitOrchestrator, type WebhookPayload } from './split-orchestrator.js';
+
+const sandboxPayInSchema = z.object({ amountKobo: z.number().int().positive().safe(), reference: z.string().min(1).max(100) }).strict();
+const webhookSchema = z.object({ event: z.string().min(1), data: z.record(z.string(), z.unknown()) }).passthrough();
+
+const sendError = (reply: FastifyReply, request: FastifyRequest, error: unknown): FastifyReply => {
+  const message = error instanceof Error ? error.message : 'Request failed';
+  if (message === 'Collection account not found') {
+    return reply.code(404).send({ error: { code: 'NOT_FOUND', message, requestId: request.id } });
+  }
+  return reply.code(400).send({ error: { code: 'INVALID_EVENT', message: 'Payment event could not be processed', requestId: request.id } });
+};
+
+export const registerSplitRoutes = (
+  app: FastifyInstance,
+  split: SplitOrchestrator,
+  webhook: PaystackWebhookService,
+  authService: Pick<AuthService, 'authenticate'>,
+  collectionMode: 'sandbox' | 'paystack_dva',
+): void => {
+  app.post('/webhooks/paystack', async (request, reply) => {
+    const rawBody = request.rawBody;
+    const signature = request.headers['x-paystack-signature'];
+    if (rawBody === undefined || typeof signature !== 'string') {
+      return reply.code(401).send({ error: { code: 'INVALID_SIGNATURE', message: 'Webhook signature is invalid', requestId: request.id } });
+    }
+    const parsed = webhookSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'INVALID_EVENT', message: 'Webhook event is invalid', requestId: request.id } });
+    try {
+      const result = await webhook.handle(rawBody, signature, parsed.data as WebhookPayload);
+      return reply.code(200).send({ received: true, duplicate: result.duplicate });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Invalid webhook signature') {
+        return reply.code(401).send({ error: { code: 'INVALID_SIGNATURE', message: 'Webhook signature is invalid', requestId: request.id } });
+      }
+      return sendError(reply, request, error);
+    }
+  });
+
+  app.post('/sandbox/pay-in', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
+    if (collectionMode !== 'sandbox') {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
+    }
+    const userId = request.user?.id;
+    if (userId === undefined) return reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: 'Authentication is required', requestId: request.id } });
+    const parsed = sandboxPayInSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: { code: 'INVALID_BODY', message: 'Request body is invalid', requestId: request.id } });
+    const idempotencyKey = request.headers['idempotency-key'];
+    if (typeof idempotencyKey !== 'string' || idempotencyKey !== parsed.data.reference) {
+      return reply.code(400).send({ error: { code: 'INVALID_IDEMPOTENCY_KEY', message: 'Idempotency-Key must match reference', requestId: request.id } });
+    }
+    try {
+      // The account number is resolved from the stored sandbox collection account by the same webhook handler.
+      const accountNumber = await split.sandboxAccountNumber(userId);
+      const signed = webhook.signSandboxPayload({
+        event: 'paysplit.sandbox.payin',
+        data: { reference: parsed.data.reference, account_number: accountNumber, amount: parsed.data.amountKobo },
+      });
+      const result = await webhook.handle(signed.rawBody, signed.signature, JSON.parse(signed.rawBody.toString('utf8')) as WebhookPayload);
+      return reply.code(202).send({ sandboxOnly: true, received: true, duplicate: result.duplicate });
+    } catch (error) {
+      return sendError(reply, request, error);
+    }
+  });
+};

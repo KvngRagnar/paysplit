@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto';
+import type { PaymentProvider } from '../providers/payment-provider.js';
+import { calculateSplit } from '../domain/split-engine.js';
+import { disbursementCapForTier } from './limits.js';
+
+export type ActiveRule = {
+  id: string;
+  priority: number;
+  kind: 'FIXED' | 'PERCENTAGE';
+  amount: number;
+  destinationType: 'BENEFICIARY' | 'SAVINGS';
+  beneficiaryId: string | null;
+};
+export type TransferRecord = {
+  id: string;
+  reference: string;
+  status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'REVERSED';
+  beneficiaryId: string;
+  amountKobo: number;
+  providerTransferCode: string | null;
+};
+export type SplitRunRecord = { id: string; userId: string; cycleKey: string; status: string; amountKobo: number };
+
+export interface SplitRepository {
+  findCollectionOwner(accountNumber: string): Promise<{ userId: string; kycTier: number } | null>;
+  findCollectionAccountNumber(userId: string): Promise<string | null>;
+  postPayIn(userId: string, reference: string, amountKobo: number): Promise<boolean>;
+  claimCycleAndCreateRun(userId: string, cycleKey: string, reference: string, amountKobo: number, status: string, snapshot: unknown): Promise<SplitRunRecord | null>;
+  getActiveRules(userId: string): Promise<ActiveRule[]>;
+  getBeneficiary(userId: string, beneficiaryId: string): Promise<{ id: string; name: string; accountNumber: string; bankCode: string; recipientCode: string | null } | null>;
+  saveRecipient(userId: string, beneficiaryId: string, recipientCode: string): Promise<void>;
+  postAllocation(runId: string, allocationId: string, destinationType: 'BENEFICIARY' | 'SAVINGS', beneficiaryId: string | null, amountKobo: number, status: string, skipReason: string | null): Promise<void>;
+  createTransfer(allocationId: string, beneficiaryId: string, amountKobo: number, reference: string): Promise<TransferRecord>;
+  transitionTransfer(reference: string, event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed', transferCode?: string, reason?: string): Promise<{ duplicate: boolean; transfer: TransferRecord | null }>;
+  markRunFinished(runId: string, status: string): Promise<void>;
+  beginWebhook(provider: string, eventKey: string, eventType: string): Promise<boolean>;
+  completeWebhook(eventKey: string): Promise<void>;
+  releaseWebhook(eventKey: string): Promise<void>;
+}
+
+export type PayInEvent = { reference: string; accountNumber: string; amountKobo: number };
+export type PayInResult = { credited: boolean; split: boolean; sandboxOnly?: true; status?: string };
+
+export class SplitOrchestrator {
+  public constructor(
+    private readonly repository: SplitRepository,
+    private readonly provider: Pick<PaymentProvider, 'createTransferRecipient' | 'initiateTransfer'>,
+    private readonly now: () => Date = () => new Date(),
+    private readonly newId: () => string = randomUUID,
+  ) {}
+
+  public async handlePayIn(event: PayInEvent): Promise<PayInResult> {
+    if (!Number.isSafeInteger(event.amountKobo) || event.amountKobo <= 0 || event.reference.trim().length === 0) {
+      throw new Error('Invalid pay-in event');
+    }
+    const owner = await this.repository.findCollectionOwner(event.accountNumber);
+    if (owner === null) throw new Error('Collection account not found');
+    const credited = await this.repository.postPayIn(owner.userId, event.reference, event.amountKobo);
+    if (!credited) return { credited: false, split: false };
+
+    const date = this.now();
+    const cycleKey = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
+    const rules = await this.repository.getActiveRules(owner.userId);
+    const cap = disbursementCapForTier(owner.kycTier);
+    const runAmount = Math.min(event.amountKobo, cap);
+    const result = calculateSplit(runAmount, rules.map((rule) => ({
+      id: rule.id,
+      priority: rule.priority,
+      kind: rule.kind.toLowerCase() as 'fixed' | 'percentage',
+      amount: rule.amount,
+      destination: `${rule.destinationType}:${rule.beneficiaryId ?? ''}`,
+    })));
+    const status = owner.kycTier < 1 ? 'HELD_KYC' : runAmount < event.amountKobo ? 'PARTIAL_TIER_LIMIT' : 'PROCESSING';
+    const snapshot = { rules, disbursementCapKobo: cap, split: result };
+    const run = await this.repository.claimCycleAndCreateRun(owner.userId, cycleKey, event.reference, event.amountKobo, status, snapshot);
+    if (run === null) return { credited: true, split: false };
+    if (owner.kycTier < 1) return { credited: true, split: true, status: 'HELD_KYC' };
+
+    const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
+    const allocationByRule = new Map<string, string>();
+    for (const allocation of result.allocations) {
+      const rule = ruleById.get(allocation.ruleId);
+      if (rule === undefined) continue;
+      const id = this.newId();
+      await this.repository.postAllocation(run.id, id, rule.destinationType, rule.beneficiaryId, allocation.allocatedKobo, 'ALLOCATED', null);
+      if (rule.destinationType !== 'BENEFICIARY' || rule.beneficiaryId === null) continue;
+      allocationByRule.set(rule.id, id);
+    }
+    for (const skipped of result.skipped) {
+      const rule = ruleById.get(skipped.ruleId);
+      if (rule === undefined) continue;
+      await this.repository.postAllocation(run.id, this.newId(), rule.destinationType, rule.beneficiaryId, 0, 'SKIPPED', skipped.reason);
+    }
+    for (const [ruleId, allocationId] of allocationByRule) {
+      const rule = ruleById.get(ruleId);
+      if (rule?.beneficiaryId === null || rule?.beneficiaryId === undefined) continue;
+      const beneficiary = await this.repository.getBeneficiary(owner.userId, rule.beneficiaryId);
+      const amountKobo = result.allocations.find((item) => item.ruleId === ruleId)?.allocatedKobo ?? 0;
+      const reference = `ps_${this.newId().replaceAll('-', '').slice(0, 42)}`;
+      await this.repository.createTransfer(allocationId, rule.beneficiaryId, amountKobo, reference);
+      if (beneficiary === null) continue;
+      let recipientCode = beneficiary.recipientCode;
+      if (recipientCode === null) {
+        try {
+          const created = await this.provider.createTransferRecipient({ name: beneficiary.name, accountNumber: beneficiary.accountNumber, bankCode: beneficiary.bankCode });
+          recipientCode = created.recipientCode;
+          await this.repository.saveRecipient(owner.userId, beneficiary.id, recipientCode);
+        } catch {
+          continue;
+        }
+      }
+      try {
+        const initiated = await this.provider.initiateTransfer({ amountKobo, recipientCode, reference });
+        // Provider acceptance is not settlement; webhook/status polling performs the terminal transition.
+        void initiated;
+      } catch {
+        // Keep the original reference and PENDING state for reconciliation; never submit with a new reference.
+      }
+    }
+    await this.repository.markRunFinished(run.id, 'PROCESSING');
+    return { credited: true, split: true, status };
+  }
+
+  public async sandboxAccountNumber(userId: string): Promise<string> {
+    const accountNumber = await this.repository.findCollectionAccountNumber(userId);
+    if (accountNumber === null) throw new Error('Collection account not found');
+    return accountNumber;
+  }
+
+  public async handleTransferEvent(event: { event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed'; reference: string; transferCode?: string; reason?: string }): Promise<boolean> {
+    const result = await this.repository.transitionTransfer(event.reference, event.event, event.transferCode, event.reason);
+    return result.duplicate;
+  }
+}
+
+export type WebhookPayload = { event: string; data: Record<string, unknown> };
+
+export class PaystackWebhookService {
+  public constructor(
+    private readonly provider: Pick<PaymentProvider, 'verifyWebhookSignature' | 'signSandboxWebhook'>,
+    private readonly repository: SplitRepository,
+    private readonly split: SplitOrchestrator,
+  ) {}
+
+  public async handle(rawBody: Buffer, signature: string, payload: WebhookPayload): Promise<{ duplicate: boolean }> {
+    if (!this.provider.verifyWebhookSignature(rawBody, signature)) throw new Error('Invalid webhook signature');
+    const event = payload.event;
+    const data = payload.data;
+    const reference = typeof data.reference === 'string' ? data.reference : '';
+    const eventKey = typeof data.id === 'string' ? `${event}:${data.id}` : `${event}:${reference}`;
+    if (reference.length === 0 || eventKey.endsWith(':')) throw new Error('Webhook event is invalid');
+    const claimed = await this.repository.beginWebhook('paystack', eventKey, event);
+    if (!claimed) return { duplicate: true };
+    try {
+      if (event === 'transfer.success' || event === 'transfer.failed' || event === 'transfer.reversed') {
+        const transferCode = typeof data.transfer_code === 'string' ? data.transfer_code : undefined;
+        const reason = typeof data.reason === 'string' ? data.reason : undefined;
+        await this.split.handleTransferEvent({ event, reference, ...(transferCode === undefined ? {} : { transferCode }), ...(reason === undefined ? {} : { reason }) });
+      } else if (event === 'charge.success' || event === 'paysplit.sandbox.payin') {
+        const customer = typeof data.customer === 'object' && data.customer !== null ? data.customer as Record<string, unknown> : {};
+        const accountNumber = typeof data.account_number === 'string' ? data.account_number : customer.account_number;
+        if (typeof accountNumber !== 'string' || typeof data.amount !== 'number') throw new Error('Pay-in webhook data is invalid');
+        await this.split.handlePayIn({ reference, accountNumber, amountKobo: data.amount });
+      } else {
+        throw new Error('Unsupported webhook event');
+      }
+      await this.repository.completeWebhook(eventKey);
+      return { duplicate: false };
+    } catch (error) {
+      await this.repository.releaseWebhook(eventKey);
+      throw error;
+    }
+  }
+
+  public signSandboxPayload(payload: WebhookPayload): { rawBody: Buffer; signature: string } {
+    const rawBody = Buffer.from(JSON.stringify(payload));
+    return { rawBody, signature: this.provider.signSandboxWebhook(rawBody) };
+  }
+}

@@ -110,6 +110,10 @@ export class PaystackProvider implements PaymentProvider {
     return expected.length === received.length && timingSafeEqual(expected, received);
   }
 
+  public signSandboxWebhook(rawBody: Buffer): string {
+    return createHmac('sha512', this.secretKey).update(rawBody).digest('hex');
+  }
+
   public async provisionCollectionAccount(userId: string): Promise<CollectionAccount> {
     if (this.collectionMode === 'paystack_dva') throw new PaystackDedicatedAccountUnavailableError();
     return this.sandboxCollectionProvider.provisionCollectionAccount(userId);

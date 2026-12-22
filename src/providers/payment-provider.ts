@@ -44,6 +44,7 @@ export interface PaymentProvider {
   initiateTransfer(input: InitiateTransferInput): Promise<TransferResult>;
   verifyTransfer(reference: string): Promise<TransferResult>;
   verifyWebhookSignature(rawBody: Buffer, signature: string): boolean;
+  signSandboxWebhook(rawBody: Buffer): string;
   provisionCollectionAccount(userId: string): Promise<CollectionAccount>;
 }
 

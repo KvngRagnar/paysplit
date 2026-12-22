@@ -11,6 +11,9 @@ import { SandboxCollectionProvider } from './providers/sandbox-collection-provid
 import { CoreService } from './core/core-service.js';
 import { PrismaCoreRepository } from './core/prisma-core-repository.js';
 import { registerCoreRoutes } from './core/core-routes.js';
+import { PrismaSplitRepository } from './split/prisma-split-repository.js';
+import { PaystackWebhookService, SplitOrchestrator } from './split/split-orchestrator.js';
+import { registerSplitRoutes } from './split/split-routes.js';
 
 const start = async (): Promise<void> => {
   const config = loadConfig();
@@ -19,6 +22,9 @@ const start = async (): Promise<void> => {
   const repository = new PrismaAuthRepository(prisma);
   const paymentProvider = createPaymentProvider(config);
   const coreService = new CoreService(new PrismaCoreRepository(prisma), paymentProvider, new SandboxCollectionProvider());
+  const splitRepository = new PrismaSplitRepository(prisma);
+  const splitService = new SplitOrchestrator(splitRepository, paymentProvider);
+  const webhookService = new PaystackWebhookService(paymentProvider, splitRepository, splitService);
   const mailer = createMailer(config);
   const resetDelivery = new MailerPasswordResetDelivery(
     mailer,
@@ -28,6 +34,7 @@ const start = async (): Promise<void> => {
   const app = buildApp();
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
+  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE);
   app.addHook('onClose', async () => prisma.$disconnect());
   try {
     await app.listen({ host: '0.0.0.0', port: config.PORT });

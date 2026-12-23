@@ -44,6 +44,7 @@ const start = async (): Promise<void> => {
     level: config.NODE_ENV === 'development' ? 'info' : 'warn',
     redact: {
       paths: [
+        'req.url',
         'req.headers.authorization',
         'req.headers.cookie',
         'req.headers["x-api-key"]',
@@ -51,6 +52,8 @@ const start = async (): Promise<void> => {
       ],
       censor: '[REDACTED]',
     },
+  }, {
+    corsOrigins: config.CORS_ORIGINS ?? [],
   });
   const splitService = new SplitOrchestrator(splitRepository, paymentProvider, undefined, undefined, {
     warn: (fields, message): void => { app.log.warn(fields, message); },
@@ -78,7 +81,7 @@ const start = async (): Promise<void> => {
   );
   registerAuthRoutes(app, authService);
   registerCoreRoutes(app, coreService, authService);
-  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV, config.PAYOUT_MODE);
+  registerSplitRoutes(app, splitService, webhookService, authService, config.COLLECTION_MODE, config.NODE_ENV, config.PAYOUT_MODE, config.ALLOW_SANDBOX_ROUTES, config.ADMIN_USER_IDS);
   registerKycRoutes(app, kycService, authService);
   registerReportingRoutes(app, new PrismaReportingRepository(prisma), authService);
   registerNotificationRoutes(app, new NotificationService(new PrismaNotificationRepository(prisma), mailer, {

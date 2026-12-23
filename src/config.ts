@@ -6,6 +6,17 @@ const configSchema = z.object({
   DATABASE_URL: z.string().min(1),
   PAYSTACK_SECRET_KEY: z.string().min(9).startsWith('sk_test_'),
   PAYOUT_MODE: z.enum(['sandbox', 'paystack']).default('sandbox'),
+  CORS_ORIGINS: z.string().min(1).transform((value) => value.split(',').map((origin) => origin.trim())).refine((origins) => origins.length > 0 && origins.every((origin) => {
+    try {
+      const url = new URL(origin);
+      return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === origin && url.username === '' && url.password === '';
+    } catch {
+      return false;
+    }
+  }), 'CORS_ORIGINS must contain exact HTTP(S) origins without paths or wildcards').optional(),
+  ALLOW_SANDBOX_ROUTES: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  ADMIN_USER_IDS: z.string().default('').transform((value) => value.split(',').map((id) => id.trim()).filter((id) => id.length > 0))
+    .refine((ids) => ids.every((id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)), 'ADMIN_USER_IDS must be comma-separated UUIDs'),
   PREMBLY_API_KEY: z.string().min(1).optional(),
   COLLECTION_MODE: z.enum(['sandbox', 'paystack_dva']).default('sandbox'),
   JWT_SECRET: z.string().min(32).optional(),

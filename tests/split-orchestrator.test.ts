@@ -81,6 +81,9 @@ class MemorySplitRepository implements SplitRepository {
     void catchUp;
     return this.scheduledUserIds.filter((userId) => !this.cycles.has(`${userId}:${cycleKey}`));
   }
+  async ownsTransferReference(userId: string, reference: string): Promise<boolean> {
+    return userId === uid && this.transfers.some((transfer) => transfer.reference === reference);
+  }
 }
 
 class FakeProvider {
@@ -275,6 +278,15 @@ describe('split orchestration', () => {
     registerSplitRoutes(productionApp, split, webhook, { authenticate: async () => user }, 'sandbox', 'production');
     const hidden = await productionApp.inject({ method: 'POST', url: '/admin/transfers/retry-pending', headers: { authorization: 'Bearer token' } });
     expect(hidden.statusCode).toBe(404);
+
+    const explicitlyAllowedApp = buildApp(); apps.push(explicitlyAllowedApp);
+    registerSplitRoutes(explicitlyAllowedApp, split, webhook, { authenticate: async () => user }, 'sandbox', 'production', 'sandbox', true);
+    const noAdmin = await explicitlyAllowedApp.inject({ method: 'POST', url: '/admin/transfers/retry-pending', headers: { authorization: 'Bearer token' } });
+    expect(noAdmin.statusCode).toBe(404);
+    const adminApp = buildApp(); apps.push(adminApp);
+    registerSplitRoutes(adminApp, split, webhook, { authenticate: async () => user }, 'sandbox', 'production', 'sandbox', true, [user.id]);
+    const allowed = await adminApp.inject({ method: 'POST', url: '/admin/transfers/retry-pending', headers: { authorization: 'Bearer token' } });
+    expect(allowed.statusCode).toBe(200);
   });
 
   it('dedupes signed webhooks, reverses failed transfers, and rejects bad signatures with 401', async () => {
@@ -345,5 +357,32 @@ describe('split orchestration', () => {
     expect(response.json().sandboxOnly).toBe('SANDBOX ONLY');
     expect(transfer.status).toBe('FAILED');
     expect(repository.reversed).toEqual([transfer.reference]);
+  });
+
+  it('hides another user transfer from the sandbox settle endpoint', async () => {
+    const { repository, split, webhook } = setup();
+    repository.rules = [{ id: 'send', priority: 1, kind: 'FIXED', amount: 100, destinationType: 'BENEFICIARY', beneficiaryId: benefId }];
+    await split.handlePayIn({ reference: 'sandbox-owner-check', accountNumber: acct, amountKobo: 500 });
+    const transfer = repository.transfers[0]!;
+    const otherUserApp = buildApp(); apps.push(otherUserApp);
+    registerSplitRoutes(otherUserApp, split, webhook, { authenticate: async () => ({ ...user, id: '44444444-4444-4444-8444-444444444444' }) }, 'sandbox');
+    const response = await otherUserApp.inject({
+      method: 'POST', url: `/sandbox/transfers/${transfer.reference}/settle`, payload: { outcome: 'success' },
+      headers: { authorization: 'Bearer other-user-token' },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(transfer.status).toBe('PENDING');
+  });
+
+  it('rate limits a burst of registered Paystack webhook requests', async () => {
+    const { app } = setup();
+    let responseStatus = 0;
+    for (let index = 0; index < 61; index += 1) {
+      responseStatus = (await app.inject({
+        method: 'POST', url: '/webhooks/paystack', payload: { event: 'transfer.success', data: { reference: 'some-reference' } },
+        headers: { 'x-paystack-signature': 'bad' },
+      })).statusCode;
+    }
+    expect(responseStatus).toBe(429);
   });
 });

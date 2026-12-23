@@ -64,6 +64,7 @@ export interface SplitRepository {
   getAvailableBalanceKobo(userId: string): Promise<number>;
   getCycleRun(userId: string, cycleKey: string): Promise<SplitRunRecord | null>;
   listScheduledUserIds(cycleKey: string, dayOfMonth: number, catchUp: boolean): Promise<string[]>;
+  ownsTransferReference(userId: string, reference: string): Promise<boolean>;
 }
 
 export type PayInEvent = { reference: string; accountNumber: string; amountKobo: number };
@@ -244,6 +245,10 @@ export class SplitOrchestrator {
     const accountNumber = await this.repository.findCollectionAccountNumber(userId);
     if (accountNumber === null) throw new Error('Collection account not found');
     return accountNumber;
+  }
+
+  public ownsTransferReference(userId: string, reference: string): Promise<boolean> {
+    return this.repository.ownsTransferReference(userId, reference);
   }
 
   public async handleTransferEvent(event: { event: 'transfer.success' | 'transfer.failed' | 'transfer.reversed'; reference: string; transferCode?: string; reason?: string }): Promise<boolean> {

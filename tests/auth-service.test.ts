@@ -161,6 +161,23 @@ describe('AuthService', () => {
     });
   });
 
+  it('keeps passwords and issued tokens out of audit metadata', async () => {
+    const repository = new MemoryAuthRepository();
+    let resetToken: string | undefined;
+    const password = '<AUDIT_PASSWORD_SENTINEL>';
+    const service = new AuthService(repository, TEST_JWT_SECRET, makeDelivery((_email, token) => { resetToken = token; }));
+    const session = await service.signUp('audit@example.test', password, requestContext);
+    await service.requestPasswordReset('audit@example.test');
+    expect(resetToken).toBeDefined();
+    await service.resetPassword(resetToken!, '<AUDIT_NEW_PASSWORD_SENTINEL>', requestContext);
+    const auditText = JSON.stringify(repository.auditLogs);
+    expect(auditText).not.toContain(password);
+    expect(auditText).not.toContain(session.accessToken);
+    expect(auditText).not.toContain(session.refreshToken);
+    expect(auditText).not.toContain(resetToken);
+    expect(repository.auditLogs.every((entry) => Object.keys(entry.metadata).every((key) => !/password|token|nin|account|image|api.?key/i.test(key)))).toBe(true);
+  });
+
   it('does not expose unknown emails through the reset delivery port', async () => {
     const repository = new MemoryAuthRepository();
     let sends = 0;

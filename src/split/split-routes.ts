@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AuthService } from '../auth/auth-service.js';
 import { createAuthenticatePreHandler } from '../auth/auth-routes.js';
 import { PaystackWebhookService, SplitOrchestrator, type WebhookPayload } from './split-orchestrator.js';
+import { createIpRateLimiter } from '../security/rate-limit.js';
 
 const sandboxPayInSchema = z.object({ amountKobo: z.number().int().positive().safe(), reference: z.string().min(1).max(100) }).strict();
 const triggerCycleSchema = z.object({}).strict();
@@ -29,8 +30,12 @@ export const registerSplitRoutes = (
   collectionMode: 'sandbox' | 'paystack_dva',
   environment: 'development' | 'test' | 'production' = 'test',
   payoutMode: 'sandbox' | 'paystack' = 'sandbox',
+  allowSandboxRoutes = false,
+  adminUserIds: string[] = [],
 ): void => {
-  app.post('/webhooks/paystack', async (request, reply) => {
+  const sandboxRoutesAllowed = environment !== 'production' || allowSandboxRoutes;
+  const webhookRateLimit = createIpRateLimiter(60, 60_000, 'Too many webhook attempts');
+  app.post('/webhooks/paystack', { onRequest: webhookRateLimit }, async (request, reply) => {
     const rawBody = request.rawBody;
     const signature = request.headers['x-paystack-signature'];
     if (rawBody === undefined || typeof signature !== 'string') {
@@ -50,7 +55,7 @@ export const registerSplitRoutes = (
   });
 
   app.post('/sandbox/pay-in', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
-    if (collectionMode !== 'sandbox') {
+    if (collectionMode !== 'sandbox' || !sandboxRoutesAllowed) {
       return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
     }
     const userId = request.user?.id;
@@ -94,7 +99,8 @@ export const registerSplitRoutes = (
   });
 
   app.post('/admin/transfers/retry-pending', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
-    if (collectionMode !== 'sandbox' || (environment !== 'development' && environment !== 'test')) {
+    const adminAllowed = environment !== 'production' || adminUserIds.includes(request.user?.id ?? '');
+    if (payoutMode !== 'sandbox' || !sandboxRoutesAllowed || !adminAllowed) {
       return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
     }
     const result = await split.retryPendingTransfers();
@@ -102,13 +108,15 @@ export const registerSplitRoutes = (
   });
 
   app.post('/sandbox/transfers/:reference/settle', { preHandler: createAuthenticatePreHandler(authService) }, async (request, reply) => {
-    if (payoutMode !== 'sandbox') {
+    if (payoutMode !== 'sandbox' || !sandboxRoutesAllowed) {
       return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Route not found', requestId: request.id } });
     }
     const params = sandboxTransferParamsSchema.safeParse(request.params);
     if (!params.success) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Resource not found', requestId: request.id } });
     const parsed = sandboxTransferSettleSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: { code: 'INVALID_BODY', message: 'Request body is invalid', requestId: request.id } });
+    const userId = request.user?.id;
+    if (userId === undefined || !await split.ownsTransferReference(userId, params.data.reference)) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'Resource not found', requestId: request.id } });
     const event = parsed.data.outcome === 'success' ? 'transfer.success' : 'transfer.failed';
     const signed = webhook.signSandboxPayload({
       event,

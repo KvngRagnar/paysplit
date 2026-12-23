@@ -7,7 +7,7 @@ describe('loadConfig', () => {
     expect(loadConfig({
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
-    })).toMatchObject({ NODE_ENV: 'development', PORT: 3_000, COLLECTION_MODE: 'sandbox', PAYOUT_MODE: 'sandbox' });
+    })).toMatchObject({ NODE_ENV: 'development', PORT: 3_000, COLLECTION_MODE: 'sandbox', PAYOUT_MODE: 'sandbox', ALLOW_SANDBOX_ROUTES: false, ADMIN_USER_IDS: [] });
     expect(loadConfig({
       DATABASE_URL: 'postgresql://placeholder.invalid/paysplit',
       PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>',
@@ -40,6 +40,20 @@ describe('loadConfig', () => {
     expect(loadConfig({ ...environment, PAYOUT_MODE: 'sandbox' }).PAYOUT_MODE).toBe('sandbox');
     expect(loadConfig({ ...environment, PAYOUT_MODE: 'paystack' }).PAYOUT_MODE).toBe('paystack');
     expect(() => loadConfig({ ...environment, PAYOUT_MODE: 'live' })).toThrow(/PAYOUT_MODE/);
+  });
+
+  it('parses restrictive CORS origins and the explicit sandbox-route override', () => {
+    const environment = { DATABASE_URL: 'postgresql://placeholder.invalid/paysplit', PAYSTACK_SECRET_KEY: 'sk_test_<PAYSTACK_SECRET_KEY>' };
+    expect(loadConfig({ ...environment, CORS_ORIGINS: 'https://app.example.test', ALLOW_SANDBOX_ROUTES: 'true' })).toMatchObject({
+      CORS_ORIGINS: ['https://app.example.test'], ALLOW_SANDBOX_ROUTES: true,
+    });
+    expect(loadConfig({ ...environment, ALLOW_SANDBOX_ROUTES: 'false' }).ALLOW_SANDBOX_ROUTES).toBe(false);
+    expect(() => loadConfig({ ...environment, ALLOW_SANDBOX_ROUTES: 'yes' })).toThrow(/ALLOW_SANDBOX_ROUTES/);
+    expect(loadConfig({ ...environment, ADMIN_USER_IDS: '11111111-1111-4111-8111-111111111111' }).ADMIN_USER_IDS)
+      .toEqual(['11111111-1111-4111-8111-111111111111']);
+    expect(() => loadConfig({ ...environment, ADMIN_USER_IDS: 'not-a-uuid' })).toThrow(/ADMIN_USER_IDS/);
+    expect(() => loadConfig({ ...environment, CORS_ORIGINS: '*' })).toThrow(/CORS_ORIGINS/);
+    expect(() => loadConfig({ ...environment, CORS_ORIGINS: 'https://app.example.test/path' })).toThrow(/CORS_ORIGINS/);
   });
 
   it('keeps JWT_SECRET optional for utility scripts and enforces its minimum when supplied', () => {

@@ -79,6 +79,12 @@ describe('KYC routes', () => {
     expect(response.statusCode).toBe(200);
     expect(notify).toHaveBeenCalledWith(userA, 'KYC_RESULT', 'Verification result', 'Your identity verification status is PASSED.');
   });
+  it('rate limits a burst of registered /kyc/* requests', async () => {
+    const { app } = setup();
+    let responseStatus = 0;
+    for (let index = 0; index < 9; index += 1) responseStatus = (await inject(app, 'GET', '/kyc/status')).statusCode;
+    expect(responseStatus).toBe(429);
+  });
   it('passes both checks, stores only a NIN hash and last four digits, and raises tier 1', async () => {
     const { app, repository, provider } = setup();
     expect((await inject(app, 'POST', '/kyc/nin', { nin })).statusCode).toBe(200);
@@ -92,6 +98,8 @@ describe('KYC routes', () => {
     expect(provider.seenImage).toBe(image);
     expect(JSON.stringify(repository.audits)).not.toContain(nin);
     expect(JSON.stringify(repository.audits)).not.toContain(image);
+    expect(JSON.stringify(repository.audits)).not.toContain('FULL_ACCOUNT_NUMBER_SENTINEL');
+    expect(JSON.stringify(repository.audits)).not.toContain('<PREMBLY_API_KEY>');
   });
 
   it('audits NIN failure without raising the tier or returning the NIN', async () => {

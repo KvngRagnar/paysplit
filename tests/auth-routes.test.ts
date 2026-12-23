@@ -90,4 +90,16 @@ describe('auth routes', () => {
     expect(passwordReset).toHaveBeenCalledTimes(2);
     await app.close();
   });
+
+  it('rate limits a burst of registered /auth/* requests', async () => {
+    const app = buildApp();
+    registerAuthRoutes(app, makeService().service);
+    let responseStatus = 0;
+    for (let index = 0; index < 21; index += 1) {
+      const response = await app.inject({ method: 'POST', url: '/auth/signup', payload: { email: `limit-${index}@example.test`, password: '<TEST_PASSWORD_FOR_UNIT_TESTS>' } });
+      responseStatus = response.statusCode;
+    }
+    expect(responseStatus).toBe(429);
+    await app.close();
+  });
 });

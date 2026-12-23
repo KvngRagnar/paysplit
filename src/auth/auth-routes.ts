@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
 import { z } from 'zod';
+import { createIpRateLimiter } from '../security/rate-limit.js';
 import { AuthError, type AuthService } from './auth-service.js';
 import type { AuthUser } from './auth-repository.js';
 
@@ -45,30 +46,6 @@ const authContext = (request: FastifyRequest): { requestId: string; ip: string }
   ip: request.ip,
 });
 
-const makeAuthRateLimiter = (): preHandlerHookHandler => {
-  const attempts = new Map<string, { windowStartedAt: number; count: number }>();
-  const windowMs = 60_000;
-  const maxAttempts = 20;
-  return async (request, reply): Promise<void> => {
-    const now = Date.now();
-    let state = attempts.get(request.ip);
-    if (state === undefined || now - state.windowStartedAt >= windowMs) {
-      state = { windowStartedAt: now, count: 0 };
-      attempts.set(request.ip, state);
-    }
-    state.count += 1;
-    if (attempts.size > 5_000) {
-      for (const [ip, entry] of attempts) if (now - entry.windowStartedAt >= windowMs) attempts.delete(ip);
-    }
-    if (state.count <= maxAttempts) return;
-    const retryAfterSeconds = Math.ceil((windowMs - (now - state.windowStartedAt)) / 1_000);
-    reply.header('retry-after', String(retryAfterSeconds));
-    reply.code(429).send({
-      error: { code: 'RATE_LIMITED', message: 'Too many authentication attempts', requestId: request.id },
-    });
-  };
-};
-
 export const createAuthenticatePreHandler = (service: Pick<AuthService, 'authenticate'>): preHandlerHookHandler =>
   async (request, reply): Promise<void> => {
     try {
@@ -79,7 +56,7 @@ export const createAuthenticatePreHandler = (service: Pick<AuthService, 'authent
   };
 
 export const registerAuthRoutes = (app: FastifyInstance, service: AuthService): void => {
-  const rateLimit = makeAuthRateLimiter();
+  const rateLimit = createIpRateLimiter(20, 60_000, 'Too many authentication attempts');
   const authenticate = createAuthenticatePreHandler(service);
 
   app.post('/auth/signup', { preHandler: rateLimit }, async (request, reply) => {

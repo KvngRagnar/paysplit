@@ -73,6 +73,16 @@ export class PrismaSplitRepository implements SplitRepository {
     return rows.map((row) => row.userId);
   }
 
+  public async ownsTransferReference(userId: string, reference: string): Promise<boolean> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT "transfer"."id" FROM "Transfer" AS "transfer"
+      JOIN "SplitAllocation" AS "allocation" ON "allocation"."id" = "transfer"."allocationId"
+      JOIN "SplitRun" AS "run" ON "run"."id" = "allocation"."splitRunId"
+      WHERE "run"."userId" = ${userId}::uuid AND "transfer"."reference" = ${reference} LIMIT 1
+    `;
+    return rows.length > 0;
+  }
+
   public async postPayIn(userId: string, reference: string, amountKobo: number): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       const id = randomUUID();

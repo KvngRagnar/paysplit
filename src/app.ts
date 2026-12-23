@@ -1,6 +1,10 @@
 import Fastify from 'fastify';
 import type { FastifyInstance, FastifyServerOptions } from 'fastify';
 import { registerPaystackRawBodyParser } from './plugins/paystack-raw-body.js';
+import helmet from '@fastify/helmet';
+import cors from '@fastify/cors';
+
+export type AppSecurityOptions = { corsOrigins?: string[] };
 
 const redactUrlCredentials = (value: string): string => value
   .replace(/\b(?:postgres(?:ql)?|mysql|redis):\/\/[^\s"'<>]+/gi, '[REDACTED_CONNECTION_STRING]')
@@ -20,8 +24,16 @@ const bodyValues = (value: unknown): string[] => {
 const redactBodyContent = (value: string, body: unknown): string =>
   bodyValues(body).reduce((result, sensitive) => result.replaceAll(sensitive, '[REDACTED_BODY_VALUE]'), value);
 
-export const buildApp = (logger: FastifyServerOptions['logger'] = false): FastifyInstance => {
+export const buildApp = (logger: FastifyServerOptions['logger'] = false, security: AppSecurityOptions = {}): FastifyInstance => {
   const app = Fastify({ logger });
+  app.register(helmet, { contentSecurityPolicy: false, crossOriginEmbedderPolicy: false });
+  app.register(cors, {
+    origin: security.corsOrigins ?? [],
+    credentials: false,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
+    maxAge: 600,
+  });
   registerPaystackRawBodyParser(app);
   app.setErrorHandler((error, request, reply) => {
     const candidateStatusCode = typeof error === 'object' && error !== null && 'statusCode' in error

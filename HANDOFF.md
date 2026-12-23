@@ -20,19 +20,30 @@ These are operator-reported live results; this handoff update did not access the
 - `POST /pay-cycles/trigger` with `Idempotency-Key`, using the current-cycle claim and available wallet balance.
 - Daily pg-boss pay-cycle scheduling and startup catch-up for passed cycle days.
 - `GET /notifications`, `POST /notifications/:id/read`, notification creation, and email delivery for split completion, transfer failure, and KYC results. These paths are unit-tested; live delivery is unverified.
+- Security changes from the current review are unit-tested but not yet verified on the live deployment: Helmet headers, exact-origin CORS, production sandbox-route gates, and route burst limits.
+
+### Security review results
+
+- Audited all registered routes. Protected user resources use authenticated identity; repository queries scope ownership. Fixed sandbox transfer settlement to verify `reference` ownership in the database query and return 404 for another user's transfer.
+- Auth routes use a 20-request/minute IP limit, KYC routes use 8/minute, and the Paystack webhook uses 60/minute at `onRequest` before JSON body parsing. Burst tests prove each returns 429.
+- These rate counters are in process memory. They work for the current single-instance demo; multiple replicas need a shared rate-limit store to enforce a global quota.
+- Added Helmet and an exact HTTP(S)-origin CORS allowlist. `CORS_ORIGINS` is optional; no browser origin is allowed when it is unset.
+- `/sandbox/*` and `/admin/*` routes are hidden in production unless `ALLOW_SANDBOX_ROUTES=true`. The global retry endpoint is sandbox-payout-only; in production it also requires the caller UUID in `ADMIN_USER_IDS`.
+- Extended log/audit tests to cover passwords, opaque tokens, NINs, full account numbers, images, and API-key-like values. Audit metadata is limited to status/reason fields; global error logging redacts request-body values and credential-bearing URLs.
+- No database or env file was accessed and no migration was applied for this review.
 
 ### Remaining (priority order)
 
 1. Live-test the pay-cycle trigger and notifications/emails.
-2. Complete a security review.
-3. Deploy to Render: configure `postinstall` to run `prisma generate`, deploy migrations with `prisma migrate deploy`, and configure env variable names only in documentation (never values).
-4. Add the OpenAPI/Swagger specification.
-5. Add a Postman collection with placeholders only.
-6. Write the README.
-7. Write the assessment tool-choice writeup.
-8. Run/finalize the demo script against the deployed sandbox setup.
+2. Deploy to Render: configure `postinstall` to run `prisma generate`, deploy migrations with `prisma migrate deploy`, and configure env variable names only in documentation (never values).
+3. Add the OpenAPI/Swagger specification.
+4. Add a Postman collection with placeholders only.
+5. Write the README.
+6. Write the assessment tool-choice writeup.
+7. Run/finalize the demo script against the deployed sandbox setup.
 
-Latest implementation commit before this handoff refresh: `e3bf527af80c769e98fd5877886553238ef89f7e`.
+Security review and code fixes are complete for this step. Production deployment configuration still needs operator verification.
+Baseline commit before this security step: `59bac90855ea05df77cdb4b838f99c26d767f614`.
 
 ## Rules
 
@@ -48,8 +59,9 @@ Latest implementation commit before this handoff refresh: `e3bf527af80c769e98fd5
 
 ### Source modules
 
-- `src/app.ts` — Fastify construction, raw JSON parser setup, generic error responses, safe unexpected-error logging, and `/health`.
-- `src/config.ts` — Zod-validated process configuration and direct database URL loader.
+- `src/app.ts` — Fastify construction, Helmet/CORS registration, raw JSON parser setup, generic error responses, safe unexpected-error logging, and `/health`.
+- `src/config.ts` — Zod-validated process configuration, exact CORS origin parsing, sandbox route override, admin UUID allowlist, and direct database URL loader.
+- `src/security/rate-limit.ts` — process-local IP rate limiter shared by auth, KYC, and webhook routes.
 - `src/server.ts` — production composition root; constructs providers, repositories, services, routes, and pg-boss.
 - `src/auth/auth-repository.ts` — auth repository contracts and record types.
 - `src/auth/auth-routes.ts` — signup, signin, refresh, signout, reset, `/me`, rate limiting, and auth preHandler.
@@ -106,12 +118,12 @@ Do not apply migrations as part of agent work unless explicitly asked.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/health` | Public | Health check |
-| POST | `/auth/signup` | Public, rate-limited | Create account/session |
-| POST | `/auth/signin` | Public, rate-limited | Sign in |
-| POST | `/auth/refresh` | Refresh token, rate-limited | Rotate refresh/access tokens |
-| POST | `/auth/signout` | Refresh token, rate-limited | Revoke presented refresh token |
-| POST | `/auth/password/forgot` | Public, rate-limited | Request reset email; always returns 202 |
-| POST | `/auth/password/reset` | Reset token, rate-limited | Consume reset token and revoke sessions |
+| POST | `/auth/signup` | Public, 20/minute IP limit | Create account/session |
+| POST | `/auth/signin` | Public, 20/minute IP limit | Sign in |
+| POST | `/auth/refresh` | Refresh token, 20/minute IP limit | Rotate refresh/access tokens |
+| POST | `/auth/signout` | Refresh token, 20/minute IP limit | Revoke presented refresh token |
+| POST | `/auth/password/forgot` | Public, 20/minute IP limit | Request reset email; always returns 202 |
+| POST | `/auth/password/reset` | Reset token, 20/minute IP limit | Consume reset token and revoke sessions |
 | GET | `/me` | Auth | Current user |
 | GET | `/beneficiaries` | Auth | List own beneficiaries |
 | POST | `/beneficiaries` | Auth | Resolve and create beneficiary |
@@ -127,13 +139,13 @@ Do not apply migrations as part of agent work unless explicitly asked.
 | POST | `/pay-cycles/trigger` | Auth; `Idempotency-Key` required | Run the current cycle from available wallet balance; existing claim returns its run |
 | GET | `/collection-account` | Auth | Read own collection account |
 | POST | `/collection-account` | Auth | Provision sandbox collection account |
-| POST | `/kyc/nin` | Auth, KYC rate-limited | Submit NIN verification |
-| POST | `/kyc/face` | Auth, KYC rate-limited | Enroll/verify face and liveness |
-| GET | `/kyc/status` | Auth, KYC rate-limited | Read own KYC tier/status |
-| POST | `/webhooks/paystack` | Public, HMAC signature required | Pay-in and transfer events |
+| POST | `/kyc/nin` | Auth, 8/minute IP limit | Submit NIN verification |
+| POST | `/kyc/face` | Auth, 8/minute IP limit | Enroll/verify face and liveness |
+| GET | `/kyc/status` | Auth, 8/minute IP limit | Read own KYC tier/status |
+| POST | `/webhooks/paystack` | Public, HMAC signature required, 60/minute IP limit | Pay-in and transfer events |
 | POST | `/sandbox/pay-in` | Auth; sandbox collection mode only | Inject signed sandbox pay-in; requires matching `Idempotency-Key` |
-| POST | `/admin/transfers/retry-pending` | Auth; sandbox mode and development/test only | Manually retry pending transfers |
-| POST | `/sandbox/transfers/:reference/settle` | Auth; `PAYOUT_MODE=sandbox` only | Inject a signed sandbox success/failure event through the Paystack webhook handler |
+| POST | `/admin/transfers/retry-pending` | Auth; sandbox payout only; production also needs `ALLOW_SANDBOX_ROUTES=true` and caller in `ADMIN_USER_IDS` | Manually retry pending transfers |
+| POST | `/sandbox/transfers/:reference/settle` | Auth and owner-scoped; `PAYOUT_MODE=sandbox`; production needs `ALLOW_SANDBOX_ROUTES=true` | Inject a signed sandbox success/failure event through the Paystack webhook handler |
 | GET | `/transfers` | Auth | Cursor-paged transfer list, optional status |
 | GET | `/transfers/:id` | Auth | Own transfer details |
 | GET | `/pay-cycles` | Auth | Cursor-paged split-run list with allocations |

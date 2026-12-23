@@ -1,27 +1,12 @@
-import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { AuthService } from '../auth/auth-service.js';
 import { createAuthenticatePreHandler } from '../auth/auth-routes.js';
 import { KycService, KycServiceError } from './kyc-service.js';
+import { createIpRateLimiter } from '../security/rate-limit.js';
 
 const ninSchema = z.object({ nin: z.string().regex(/^\d{11}$/) }).strict();
 const imageSchema = z.object({ image: z.string().min(4).max(1_398_104).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/) }).strict();
-
-const makeRateLimit = (): preHandlerHookHandler => {
-  const attempts = new Map<string, { startedAt: number; count: number }>();
-  return async (request, reply): Promise<void> => {
-    const now = Date.now();
-    let entry = attempts.get(request.ip);
-    if (entry === undefined || now - entry.startedAt >= 60_000) {
-      entry = { startedAt: now, count: 0 };
-      attempts.set(request.ip, entry);
-    }
-    entry.count += 1;
-    if (entry.count <= 8) return;
-    reply.header('retry-after', String(Math.ceil((60_000 - (now - entry.startedAt)) / 1_000)));
-    reply.code(429).send({ error: { code: 'RATE_LIMITED', message: 'Too many KYC attempts', requestId: request.id } });
-  };
-};
 
 const userId = (request: FastifyRequest): string | null => request.user?.id ?? null;
 const context = (request: FastifyRequest): { requestId: string; ip: string } => ({ requestId: request.id, ip: request.ip });
@@ -39,7 +24,7 @@ const sendError = (reply: FastifyReply, request: FastifyRequest, error: unknown)
 };
 
 export const registerKycRoutes = (app: FastifyInstance, service: KycService, authService: Pick<AuthService, 'authenticate'>): void => {
-  const rateLimit = makeRateLimit();
+  const rateLimit = createIpRateLimiter(8, 60_000, 'Too many KYC attempts');
   const protectedKyc = [createAuthenticatePreHandler(authService), rateLimit];
 
   app.post('/kyc/nin', { preHandler: protectedKyc }, async (request, reply) => {

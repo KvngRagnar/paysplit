@@ -5,6 +5,7 @@ Backend API and engine that routes a user's incoming salary into savings and tra
 - **Live API:** https://paysplit-hq1b.onrender.com (free Render tier, may take up to a minute to wake)
 - **OpenAPI spec:** [`openapi.yaml`](openapi.yaml)
 - **curl examples:** [`curl-examples.md`](curl-examples.md)
+- **Tool-choice writeup:** [`TOOLS.md`](TOOLS.md)
 - **Demo flow script:** `npm run demo:flow`
 
 ## Example

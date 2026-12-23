@@ -1,0 +1,206 @@
+openapi: 3.0.3
+info:
+  title: PaySplit API
+  version: 0.1.0
+  description: |
+    Backend API that routes a user's incoming salary into savings and beneficiary transfers by user-defined rules.
+    - All money is integer kobo (NGN 1 = 100 kobo). BigInt amounts are serialized as JSON strings.
+    - Errors use {"error":{"code","message","requestId"}}.
+    - Money-moving endpoints require an Idempotency-Key header.
+    - /sandbox/* and /admin/* are sandbox-only and disabled in production unless ALLOW_SANDBOX_ROUTES=true.
+    - The collection account and payouts run in labeled SANDBOX mode because Paystack test mode did not enable dedicated accounts or transfer recipients for this business.
+servers:
+  - url: https://paysplit-hq1b.onrender.com
+  - url: http://localhost:3000
+security:
+  - bearerAuth: []
+tags:
+  - name: Auth
+  - name: KYC
+  - name: Beneficiaries
+  - name: Split rules
+  - name: Wallets and money
+  - name: Pay cycles
+  - name: Transfers
+  - name: Reporting
+  - name: Notifications
+  - name: Webhooks
+  - name: Sandbox
+paths:
+  /health:
+    get: {tags: [Auth], summary: Liveness check, security: [], responses: {'200': {description: OK}}}
+  /auth/signup:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Credentials'}
+      responses: {'201': {$ref: '#/components/responses/Tokens'}, '409': {$ref: '#/components/responses/Error'}, '422': {$ref: '#/components/responses/Error'}, '429': {$ref: '#/components/responses/Error'}}
+  /auth/signin:
+    post:
+      tags: [Auth]
+      summary: Sign in
+      security: []
+      requestBody: {$ref: '#/components/requestBodies/Credentials'}
+      responses: {'200': {$ref: '#/components/responses/Tokens'}, '401': {$ref: '#/components/responses/Error'}, '429': {$ref: '#/components/responses/Error'}}
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token (reuse revokes the token family). Field names - verify.
+      security: []
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}}}}
+      responses: {'200': {$ref: '#/components/responses/Tokens'}, '401': {$ref: '#/components/responses/Error'}}
+  /auth/signout:
+    post:
+      tags: [Auth]
+      summary: Revoke the presented refresh token. Field names - verify.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {refreshToken: {type: string}}}}}}
+      responses: {'204': {description: Signed out}, '401': {$ref: '#/components/responses/Error'}}
+  /auth/password/forgot:
+    post:
+      tags: [Auth]
+      summary: Request a reset email. Always 202, never reveals whether the email exists.
+      security: []
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}}
+      responses: {'202': {description: Accepted}}
+  /auth/password/reset:
+    post:
+      tags: [Auth]
+      summary: Reset password with a single-use token. Revokes all refresh tokens. Field names - verify.
+      security: []
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [token, password], properties: {token: {type: string}, password: {type: string, minLength: 12}}}}}}
+      responses: {'200': {description: Password changed}, '400': {$ref: '#/components/responses/Error'}}
+  /me:
+    get:
+      tags: [Auth]
+      summary: Current user (id, email, status, kycTier)
+      responses: {'200': {description: OK}, '401': {$ref: '#/components/responses/Error'}}
+  /kyc/nin:
+    post:
+      tags: [KYC]
+      summary: Verify NIN with Prembly sandbox. Only a hash and last 4 digits are stored.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [nin], properties: {nin: {type: string, pattern: '^[0-9]{11}$'}}}}}}
+      responses: {'200': {$ref: '#/components/responses/Kyc'}, '503': {$ref: '#/components/responses/Error'}}
+  /kyc/face:
+    post:
+      tags: [KYC]
+      summary: Enrol and verify a live face (liveness enforced). Tier becomes 1 when NIN and face both pass.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [image], properties: {image: {type: string, description: Base64 JPEG or PNG}}}}}}
+      responses: {'200': {$ref: '#/components/responses/Kyc'}, '4XX': {$ref: '#/components/responses/Error'}}
+  /kyc/status:
+    get:
+      tags: [KYC]
+      summary: NIN status, face status, tier
+      responses: {'200': {$ref: '#/components/responses/Kyc'}}
+  /beneficiaries:
+    get: {tags: [Beneficiaries], summary: List beneficiaries (last 4 digits only), responses: {'200': {description: OK}}}
+    post:
+      tags: [Beneficiaries]
+      summary: Create a beneficiary. The bank account is resolved via Paystack first.
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name, bankCode, accountNumber], properties: {name: {type: string}, bankCode: {type: string, example: '001'}, accountNumber: {type: string, example: '0000000000'}}}}}}
+      responses: {'201': {description: Created}, '422': {$ref: '#/components/responses/Error'}}
+  /beneficiaries/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    patch: {tags: [Beneficiaries], summary: Update a beneficiary, requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}}}}}}, responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Beneficiaries], summary: Soft delete, responses: {'204': {description: Deleted}, '404': {$ref: '#/components/responses/Error'}}}
+  /split-rules:
+    get: {tags: [Split rules], summary: List rules in priority order, responses: {'200': {description: OK}}}
+    post:
+      tags: [Split rules]
+      summary: Create a rule. FIXED amount in kobo, or PERCENTAGE in basis points (1000 = 10%). Active percentages total at most 10000.
+      requestBody: {$ref: '#/components/requestBodies/Rule'}
+      responses: {'201': {description: Created}, '422': {$ref: '#/components/responses/Error'}}
+  /split-rules/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    patch: {tags: [Split rules], summary: Update a rule, requestBody: {$ref: '#/components/requestBodies/Rule'}, responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+    delete: {tags: [Split rules], summary: Delete a rule, responses: {'204': {description: Deleted}, '404': {$ref: '#/components/responses/Error'}}}
+  /wallets:
+    get: {tags: [Wallets and money], summary: Wallets with ledger-derived balanceKobo (string), responses: {'200': {description: OK}}}
+  /collection-account:
+    get: {tags: [Wallets and money], summary: Get the user's collection account, responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+    post: {tags: [Wallets and money], summary: Provision a collection account (labeled SANDBOX), requestBody: {content: {application/json: {schema: {type: object}}}}, responses: {'201': {description: Created}}}
+  /pay-cycle-settings:
+    get: {tags: [Pay cycles], summary: Get cycle settings, responses: {'200': {description: OK}}}
+    put:
+      tags: [Pay cycles]
+      summary: Set cycle day (1-28) and enabled flag
+      requestBody: {content: {application/json: {schema: {type: object, properties: {dayOfMonth: {type: integer, minimum: 1, maximum: 28}, enabled: {type: boolean}}}}}}
+      responses: {'200': {description: OK}}
+  /pay-cycles:
+    get: {tags: [Pay cycles], summary: List split runs, responses: {'200': {description: OK}}}
+  /pay-cycles/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {tags: [Pay cycles], summary: 'Split run with allocations, statuses and skip reasons', responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+  /pay-cycles/trigger:
+    post:
+      tags: [Pay cycles]
+      summary: Manually trigger the current cycle (YYYY-MM). If already claimed, returns the existing run with created=false.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody: {content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: 'payCycle and created flag'}}
+  /transfers:
+    get:
+      tags: [Transfers]
+      summary: List transfers (cursor pagination, status filter)
+      parameters: [{name: status, in: query, schema: {type: string, enum: [PENDING, SUCCESS, FAILED, REVERSED]}}, {name: cursor, in: query, schema: {type: string}}]
+      responses: {'200': {description: OK}}
+  /transfers/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {tags: [Transfers], summary: Get a transfer, responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+  /transactions:
+    get:
+      tags: [Reporting]
+      summary: Ledger-derived history (cursor pagination)
+      parameters: [{name: from, in: query, schema: {type: string, format: date}}, {name: to, in: query, schema: {type: string, format: date}}, {name: type, in: query, schema: {type: string}}, {name: cursor, in: query, schema: {type: string}}]
+      responses: {'200': {description: OK}}
+  /transactions/{id}/receipt:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get: {tags: [Reporting], summary: 'Receipt with state pending, settled or reversed', responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+  /statements:
+    get:
+      tags: [Reporting]
+      summary: Statement with opening + credits - debits = closing; internal wallet moves excluded from totals
+      parameters: [{name: from, in: query, required: true, schema: {type: string, format: date}}, {name: to, in: query, required: true, schema: {type: string, format: date}}]
+      responses: {'200': {description: OK}}
+  /notifications:
+    get: {tags: [Notifications], summary: 'List notifications (SPLIT_COMPLETED, KYC_RESULT, TRANSFER_FAILED)', responses: {'200': {description: OK}}}
+  /notifications/{id}/read:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post: {tags: [Notifications], summary: Mark as read, responses: {'200': {description: OK}, '404': {$ref: '#/components/responses/Error'}}}
+  /webhooks/paystack:
+    post:
+      tags: [Webhooks]
+      summary: Paystack webhook. HMAC SHA512 of the raw body in x-paystack-signature, deduplicated by event key.
+      security: []
+      parameters: [{name: x-paystack-signature, in: header, required: true, schema: {type: string}}]
+      requestBody: {content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: Accepted or duplicate}, '401': {$ref: '#/components/responses/Error'}}
+  /sandbox/pay-in:
+    post:
+      tags: [Sandbox]
+      summary: SANDBOX ONLY. Simulate a salary pay-in, which triggers the split. Idempotency-Key must equal reference.
+      parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [amountKobo, reference], properties: {amountKobo: {type: integer, example: 60000000}, reference: {type: string, example: demo-payin-001}}}}}}
+      responses: {'202': {description: Accepted}, '400': {$ref: '#/components/responses/Error'}}
+  /sandbox/transfers/{reference}/settle:
+    post:
+      tags: [Sandbox]
+      summary: SANDBOX ONLY. Settle a transfer through the signed webhook handler (success or failed with ledger reversal).
+      parameters: [{name: reference, in: path, required: true, schema: {type: string}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [outcome], properties: {outcome: {type: string, enum: [success, failed]}, reason: {type: string}}}}}}
+      responses: {'200': {description: Processed}, '404': {$ref: '#/components/responses/Error'}}
+  /admin/transfers/retry-pending:
+    post: {tags: [Sandbox], summary: 'Retry pending transfers. Sandbox or admin only.', requestBody: {content: {application/json: {schema: {type: object}}}}, responses: {'200': {description: Counts}}}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT, description: 'Access token, 15 minutes'}
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    IdempotencyKey: {name: Idempotency-Key, in: header, required: true, schema: {type: string}}
+  requestBodies:
+    Credentials: {required: true, content: {application/json: {schema: {type: object, required: [email, password], properties: {email: {type: string, format: email}, password: {type: string, minLength: 12}}}}}}
+    Rule: {required: true, content: {application/json: {schema: {type: object, properties: {destinationType: {type: string, enum: [BENEFICIARY, SAVINGS]}, beneficiaryId: {type: string, format: uuid}, kind: {type: string, enum: [FIXED, PERCENTAGE]}, amount: {type: integer, description: kobo for FIXED or basis points for PERCENTAGE}, priority: {type: integer}, active: {type: boolean}}}}}}
+  responses:
+    Tokens: {description: Tokens, content: {application/json: {schema: {type: object, properties: {tokenType: {type: string, example: Bearer}, expiresIn: {type: integer, example: 900}, accessToken: {type: string}, refreshToken: {type: string}}}}}}
+    Kyc: {description: KYC state, content: {application/json: {schema: {type: object, properties: {kyc: {type: object, properties: {ninStatus: {type: string}, faceStatus: {type: string}, status: {type: string}, kycTier: {type: integer}}}}}}}}
+    Error: {description: Error, content: {application/json: {schema: {type: object, properties: {error: {type: object, properties: {code: {type: string}, message: {type: string}, requestId: {type: string}}}}}}}}

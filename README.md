@@ -58,3 +58,6 @@ npm test
 - 4 high npm audit advisories in the Prisma CLI's build-time chain; not on the request path.
 - Tier caps are demo policy. BigInt amounts are JSON strings.
 - Emails use the console mailer unless SMTP is configured.
+
+
+Short demo video link : https://drive.google.com/file/d/1zUcUNktmwk9hTAq-tLb6QivF4u23tQwP/view?usp=sharing

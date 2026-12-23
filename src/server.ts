@@ -29,7 +29,7 @@ import { registerNotificationRoutes } from './notifications/notification-routes.
 const start = async (): Promise<void> => {
   const config = loadConfig();
   if (config.JWT_SECRET === undefined) throw new Error('JWT_SECRET is required to start the API server');
-  const prisma = new PrismaClient();
+  const prisma = new PrismaClient({ transactionOptions: { maxWait: 10000, timeout: 30000 } });
   const repository = new PrismaAuthRepository(prisma);
   const paymentProvider = createPaymentProvider(config);
   const coreService = new CoreService(new PrismaCoreRepository(prisma), paymentProvider, new SandboxCollectionProvider());
